@@ -41,26 +41,31 @@ mod settings;
 #[cfg(test)]
 mod tests;
 pub(super) use lanes::{
-    all_lane_blocks, branches_around, lds_barrier_safe, lds_meetings, lds_init_hoists,
-    lane_constant_masks, lane_regions, lane_uniform, meeting_mode, need, needs_every_lane,
-    ordered_section, reads_mask_as_data, take_needs, wave_local, wave_local_strict,
-    DIVERGENT_MASK_EXCHANGE, LANE_MASK, MASK_ELSEWHERE,
+    branches_around, lds_barrier_safe, needs_every_lane, reads_mask_as_data, take_needs,
+    wave_local, wave_local_strict, DIVERGENT_MASK_EXCHANGE, LANE_MASK, MASK_ELSEWHERE,
+};
+use lanes::{
+    all_lane_blocks, need, lane_uniform, meeting_mode, lds_meetings,
+    lane_constant_masks, lds_init_hoists, ordered_section,
 };
 pub use lanes::lds_init_hoist_on;
-pub(super) use formats::*;
+use formats::*;
+use settings::{f16_nearest_on, own_bits_on, NEEDS, LOCAL_WAVES, LOCAL_ANY, FIRST_HALF_PAIRS};
 pub(super) use settings::{
-    f16_nearest_on, host_max_wave, host_rdna, own_bits_on, with_first_half_pairs,
-    with_local_waves, with_local_waves_any, FIRST_HALF,
+    host_max_wave, host_rdna, with_first_half_pairs, with_local_waves, with_local_waves_any,
+    FIRST_HALF,
 };
 #[cfg(test)]
 pub(super) use settings::{
     test_fast_rcp, test_legacy_mul_opt, test_legacy_mul_plain, test_loop_limit_enabled,
     test_mesh_alloc_counts, test_narrow_barrier, test_rdna_fp16_opt, test_rdna_opt,
-    test_rdna_valu_opt, test_rdna_wave32, TEST_FAST_RCP, TEST_FORCE_ANYHIT, TEST_HOST_WAVE,
-    TEST_LEGACY_MUL_OPT, TEST_LEGACY_MUL_PLAIN, TEST_LOOP_LIMIT_ENABLED,
-    TEST_MESH_ALLOC_COUNTS, TEST_NARROW_BARRIER, TEST_RDNA, TEST_RDNA_FP16_OPT,
-    TEST_RDNA_OPT, TEST_RDNA_VALU_OPT, TEST_RDNA_WAVE32,
+    test_rdna_valu_opt, test_rdna_wave32, TEST_FAST_RCP, TEST_HOST_WAVE, TEST_LEGACY_MUL_OPT,
+    TEST_LEGACY_MUL_PLAIN, TEST_LOOP_LIMIT_ENABLED, TEST_MESH_ALLOC_COUNTS,
+    TEST_NARROW_BARRIER, TEST_RDNA, TEST_RDNA_FP16_OPT, TEST_RDNA_OPT, TEST_RDNA_VALU_OPT,
+    TEST_RDNA_WAVE32, TEST_F16_NEAREST,
 };
+#[cfg(test)]
+use settings::TEST_FORCE_ANYHIT;
 pub use settings::{host_settings, set_host_max_wave, set_host_rdna};
 use signature::*;
 

@@ -1,5 +1,3 @@
-use super::*;
-
 /// The widest wave the host GPU runs (0: not known – no host-specific forms); see
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -12,11 +10,11 @@ pub fn set_host_max_wave(lanes: u32) {
 
 thread_local! {
     /// See [`take_needs`].
-    static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    pub(super) static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
     /// See [`with_local_waves`].
-    static LOCAL_WAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static LOCAL_WAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_local_waves_any`].
-    static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// As [`with_local_waves`], with every other use of a lane mask as a number
@@ -26,7 +24,7 @@ thread_local! {
 /// operations promise; a program that takes one wave to be its whole
 /// thread group gets per-half results. The last resort for programs that
 /// do not translate otherwise.
-pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
+pub(in crate::emit) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
     let was = LOCAL_ANY.replace(true);
     let r = with_local_waves(f);
     LOCAL_ANY.set(was);
@@ -49,7 +47,7 @@ pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
 /// a wave-wide result as data for the whole console wave (a tile's maximum,
 /// say, with one wave per thread group) gets its half's result. It is used
 /// only for programs that do not translate otherwise.
-pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
+pub(in crate::emit) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
     let was = LOCAL_WAVES.replace(true);
     let r = f();
     LOCAL_WAVES.set(was);
@@ -74,7 +72,7 @@ pub(super) fn f16_nearest_on() -> bool {
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`f16_nearest_on`], for its thread only.
-    pub(super) static TEST_F16_NEAREST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(in crate::emit) static TEST_F16_NEAREST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `VICTORY_WAVE_OWN_BITS=0`: a wave OR where not every lane runs is refused as before
@@ -117,83 +115,83 @@ pub fn set_host_rdna(on: bool) {
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`host_rdna`], for its thread only.
-    pub(super) static TEST_RDNA: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    pub(in crate::emit) static TEST_RDNA: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     /// Test hook to simulate a lifted `AnyHit` loop for RDNA Wave32 policy unit tests.
     pub(super) static TEST_FORCE_ANYHIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Test hook for [`super::super::rdna_wave32`], for its thread only.
-    pub(super) static TEST_RDNA_WAVE32: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    pub(in crate::emit) static TEST_RDNA_WAVE32: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
     /// Test hook for [`super::super::loop_limit_enabled`], for its thread only.
-    pub(super) static TEST_LOOP_LIMIT_ENABLED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(in crate::emit) static TEST_LOOP_LIMIT_ENABLED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test hook for [`super::super::narrow_barrier_on`], for its thread only.
-    pub(super) static TEST_NARROW_BARRIER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(in crate::emit) static TEST_NARROW_BARRIER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test hook for [`super::super::mesh_alloc_counts_on`], for its thread only.
-    pub(super) static TEST_MESH_ALLOC_COUNTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(in crate::emit) static TEST_MESH_ALLOC_COUNTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test hook for [`super::super::fast_rcp_on`], for its thread only.
-    pub(super) static TEST_FAST_RCP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(in crate::emit) static TEST_FAST_RCP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test hook for [`super::super::rdna_opt_on`], for its thread only.
-    pub(super) static TEST_RDNA_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(in crate::emit) static TEST_RDNA_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test hook for [`super::super::legacy_mul_opt_on`], for its thread only.
-    pub(super) static TEST_LEGACY_MUL_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(in crate::emit) static TEST_LEGACY_MUL_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test hook for [`super::super::legacy_mul_plain_on`], for its thread only.
-    pub(super) static TEST_LEGACY_MUL_PLAIN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(in crate::emit) static TEST_LEGACY_MUL_PLAIN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test hook for [`super::super::rdna_valu_opt_on`], for its thread only.
-    pub(super) static TEST_RDNA_VALU_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(in crate::emit) static TEST_RDNA_VALU_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test hook for [`super::super::rdna_fp16_opt_on`], for its thread only.
-    pub(super) static TEST_RDNA_FP16_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(in crate::emit) static TEST_RDNA_FP16_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
-pub(super) fn test_rdna_wave32() -> Option<u8> {
+pub(in crate::emit) fn test_rdna_wave32() -> Option<u8> {
     TEST_RDNA_WAVE32.get()
 }
 
 #[cfg(test)]
-pub(super) fn test_loop_limit_enabled() -> Option<bool> {
+pub(in crate::emit) fn test_loop_limit_enabled() -> Option<bool> {
     TEST_LOOP_LIMIT_ENABLED.get()
 }
 
 #[cfg(test)]
-pub(super) fn test_narrow_barrier() -> Option<bool> {
+pub(in crate::emit) fn test_narrow_barrier() -> Option<bool> {
     TEST_NARROW_BARRIER.get()
 }
 
 #[cfg(test)]
-pub(super) fn test_mesh_alloc_counts() -> Option<bool> {
+pub(in crate::emit) fn test_mesh_alloc_counts() -> Option<bool> {
     TEST_MESH_ALLOC_COUNTS.get()
 }
 
 #[cfg(test)]
-pub(super) fn test_fast_rcp() -> Option<bool> {
+pub(in crate::emit) fn test_fast_rcp() -> Option<bool> {
     TEST_FAST_RCP.get()
 }
 
 #[cfg(test)]
-pub(super) fn test_rdna_opt() -> Option<bool> {
+pub(in crate::emit) fn test_rdna_opt() -> Option<bool> {
     TEST_RDNA_OPT.get()
 }
 
 #[cfg(test)]
-pub(super) fn test_legacy_mul_opt() -> Option<bool> {
+pub(in crate::emit) fn test_legacy_mul_opt() -> Option<bool> {
     TEST_LEGACY_MUL_OPT.get()
 }
 
 #[cfg(test)]
-pub(super) fn test_legacy_mul_plain() -> Option<bool> {
+pub(in crate::emit) fn test_legacy_mul_plain() -> Option<bool> {
     TEST_LEGACY_MUL_PLAIN.get()
 }
 
 #[cfg(test)]
-pub(super) fn test_rdna_valu_opt() -> Option<bool> {
+pub(in crate::emit) fn test_rdna_valu_opt() -> Option<bool> {
     TEST_RDNA_VALU_OPT.get()
 }
 
 #[cfg(test)]
-pub(super) fn test_rdna_fp16_opt() -> Option<bool> {
+pub(in crate::emit) fn test_rdna_fp16_opt() -> Option<bool> {
     TEST_RDNA_FP16_OPT.get()
 }
 
 /// The bits of [`super::super::rdna`] that count on this host.
-pub(super) fn host_rdna() -> u32 {
+pub(in crate::emit) fn host_rdna() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_RDNA.get() {
         return bits;
@@ -203,25 +201,25 @@ pub(super) fn host_rdna() -> u32 {
 
 /// The refusal of a first half of an interpolation whose result is read
 /// as data ([`Lower::interp`]).
-pub(super) const FIRST_HALF: &str = "the first half of an interpolation";
+pub(in crate::emit) const FIRST_HALF: &str = "the first half of an interpolation";
 
 thread_local! {
     /// Whether first halves of interpolations are evaluated as the pair
     /// they start ([`with_first_half_pairs`]).
-    static FIRST_HALF_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static FIRST_HALF_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Runs `translate` with first halves of interpolations evaluated as the
 /// pair they start: the translation of a program refused with
 /// [`FIRST_HALF`] (`VICTORY_FIRST_HALF=0`: refused again, as before).
-pub(super) fn with_first_half_pairs<R>(translate: impl FnOnce() -> R) -> R {
+pub(in crate::emit) fn with_first_half_pairs<R>(translate: impl FnOnce() -> R) -> R {
     let before = FIRST_HALF_PAIRS.replace(true);
     let result = translate();
     FIRST_HALF_PAIRS.set(before);
     result
 }
 
-pub(super) fn host_max_wave() -> u32 {
+pub(in crate::emit) fn host_max_wave() -> u32 {
     #[cfg(test)]
     if let Some(lanes) = TEST_HOST_WAVE.get() {
         return lanes;
@@ -232,5 +230,5 @@ pub(super) fn host_max_wave() -> u32 {
 #[cfg(test)]
 thread_local! {
     /// A test's host wave size, for its thread only ([`set_host_max_wave`] is the process's).
-    pub(super) static TEST_HOST_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    pub(in crate::emit) static TEST_HOST_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }

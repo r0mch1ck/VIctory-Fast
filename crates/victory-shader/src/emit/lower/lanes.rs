@@ -1,10 +1,10 @@
 use super::*;
 
-pub(super) const LANE_MASK: Why = "a lane mask read as data";
-pub(super) const DIVERGENT_MASK_EXCHANGE: Why = "a lane mask exchanged where not every lane runs";
+pub(in crate::emit) const LANE_MASK: Why = "a lane mask read as data";
+pub(in crate::emit) const DIVERGENT_MASK_EXCHANGE: Why = "a lane mask exchanged where not every lane runs";
 /// A mask with lanes outside EXEC where it is written, read as a number where the lanes that
 /// run that block are not all of the wave.
-pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read as data";
+pub(in crate::emit) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read as data";
 
 /// Instructions that read a lane mask (not EXEC implicitly, not a lane's
 /// bit) as a number.
@@ -26,8 +26,8 @@ pub(super) fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
 /// separates every LDS write/atomic from every LDS read (both RAW and WAR) with a
 /// full-group `s_barrier`, so AMD RDNA can run it in Wave32 without `split_lds`
 /// barriers or implicit 64-lane lockstep assumptions.
-pub(super) fn lds_barrier_safe(p: &Program, st: &Structured, group: u32) -> bool {
-    if group < 128 || super::group_sync() == 0 {
+pub(in crate::emit) fn lds_barrier_safe(p: &Program, st: &Structured, group: u32) -> bool {
+    if group < 128 || super::super::group_sync() == 0 {
         return false;
     }
     let Some(all) = all_lane_blocks(st) else {
@@ -179,7 +179,7 @@ pub(super) fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
 /// host waves must meet, [`take_needs`]): the ones to take wave-wide
 /// ([`crate::structure::structure_wide`]) so that every lane runs those blocks. None if one
 /// of them is a branch whose wave-wide meaning is not known ([`Structured::wave_any`]).
-pub(super) fn branches_around(st: &Structured, needs: &[usize]) -> Option<Vec<usize>> {
+pub(in crate::emit) fn branches_around(st: &Structured, needs: &[usize]) -> Option<Vec<usize>> {
     let mut out = Vec::new();
     for (d, region) in lane_regions(st)? {
         if needs.iter().any(|&b| region.get(b).copied().unwrap_or(false)) {
@@ -192,13 +192,13 @@ pub(super) fn branches_around(st: &Structured, needs: &[usize]) -> Option<Vec<us
 
 /// Whether a refusal is of code that needs every lane of the wave where it stands (two host
 /// waves meeting there), which the other forms of the program may give it.
-pub(super) fn needs_every_lane(what: &str) -> bool {
+pub(in crate::emit) fn needs_every_lane(what: &str) -> bool {
     what.ends_with("where not every lane runs") || what == MASK_ELSEWHERE
 }
 
 /// The blocks where the last lowering on this thread wanted every lane and did not have it
 /// (its "... where not every lane runs" refusals), which it forgets.
-pub(super) fn take_needs() -> Vec<usize> {
+pub(in crate::emit) fn take_needs() -> Vec<usize> {
     NEEDS.take()
 }
 
@@ -283,7 +283,7 @@ pub(super) enum Wave {
     /// The number of the wave's first lane in a mask (`s_ff1`).
     First,
     /// A reduction over the wave's lanes: a count, a sum, a minimum...
-    Total(super::wave::Op),
+    Total(super::super::wave::Op),
     /// A count or sum over the lanes below this one.
     Prefix,
     /// Derived from what a first-lane atomic returned: the slots the wave reserved.
@@ -304,14 +304,14 @@ pub(super) enum Wave {
 // shortcut: `v_readfirstlane` of a value that differs between lanes is taken as it is (this
 // host wave's first lane), and a guarded write of a plain value over a wave-dependent one is
 // the only mix of old and new lanes that is looked at.
-pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'static str)> {
+pub(in crate::emit) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'static str)> {
     wave_local_checked(p, st, None)
 }
 
 /// [`wave_local`] with an added soundness guard for opt-in RDNA Wave32 Mode 2:
 /// rejects any `v_readfirstlane_b32` outside `waterfall.reads`, `own_bits`,
 /// `Wave::Base`, and `lane_uniform`.
-pub(super) fn wave_local_strict(
+pub(in crate::emit) fn wave_local_strict(
     p: &Program,
     st: &Structured,
     res: &Resources,
@@ -324,7 +324,7 @@ pub(super) fn wave_local_checked(
     st: &Structured,
     strict_res: Option<&Resources>,
 ) -> Result<(), (usize, &'static str)> {
-    use super::wave::{Op, Shape};
+    use super::super::wave::{Op, Shape};
     const FIRST: Why = "a wave's first-lane number used as data";
     const TOTAL: Why = "a count or sum over the wave used as data";
     const PREFIX: Why = "a count or sum over the lanes below used without a reserved base";
@@ -336,7 +336,7 @@ pub(super) fn wave_local_checked(
             .map(|all| lane_uniform(p, st, &all, false))
             .unwrap_or_default();
         let own_bits = if own_bits_on() {
-            super::own_bits::find(p, st, false)
+            super::super::own_bits::find(p, st, false)
         } else {
             Default::default()
         };
@@ -501,7 +501,7 @@ pub(super) fn wave_local_checked(
         };
         Ok((out, reserved))
     };
-    let sections: Vec<_> = (0..p.blocks.len()).map(|b| super::wave::sections(p, b)).collect();
+    let sections: Vec<_> = (0..p.blocks.len()).map(|b| super::super::wave::sections(p, b)).collect();
     let order = crate::ir::reverse_postorder(&p.blocks);
     let pass = |kind: &mut HashMap<Value, Wave>, firsts: &mut HashSet<Value>, check: bool| -> Result<(), (usize, Why)> {
         for &b in &order {
@@ -652,7 +652,7 @@ pub(super) fn wave_local_checked(
 /// a wait for the group with a shared-memory fence; the fence alone with
 /// `VICTORY_GROUP_SYNC=0` ([`super::group_sync`]).
 pub(super) fn meeting_mode() -> u32 {
-    if super::group_sync() == 0 { 8 } else { 1 | 8 }
+    if super::super::group_sync() == 0 { 8 } else { 1 | 8 }
 }
 
 /// LDS accesses of a console wave run as two host waves, where some sit in blocks that only
@@ -931,7 +931,7 @@ pub(super) fn ordered_section(p: &Program) -> HashSet<Site> {
 }
 
 
-pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
+pub(in crate::emit) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
     // A scalar select uses the condition of the whole guest wave, even
     // when the preceding mask operation has no scalar-dword consumers.
     if matches!(i.fields, Fields::Sop { .. } | Fields::Valu(_))
