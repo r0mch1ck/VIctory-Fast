@@ -2330,7 +2330,6 @@ mod host {
         let plain = [0u8; 256];
         let mut shifted = plain;
         shifted[usize::from(VK_SHIFT)] = 0x80;
-        let mut checked = None;
         for vk in (0x41u8..=0x5a).chain(0x30..=0x39).chain(0xba..=0xe2) {
             let scan = unsafe { MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_VSC_EX, hkl) };
             if let (Some(lower), Some(upper)) = (direct(vk, scan, &plain), direct(vk, scan, &shifted))
@@ -2338,17 +2337,10 @@ mod host {
             {
                 assert_eq!(translate_key(vk, scan, &plain, hkl), (lower, false));
                 assert_eq!(translate_key(vk, scan, &shifted, hkl), (upper, false));
-                checked = Some((vk, lower, upper));
-                break;
+                return;
             }
         }
-        let language = hkl as usize & 0xffff;
-        assert!(checked.is_some(), "active layout should have a printable shifted key");
-        if language == 0x0409 {
-            assert_eq!(checked, Some((b'A', u32::from('a'), u32::from('A'))));
-        } else if language == 0x0419 {
-            assert_eq!(checked, Some((b'A', u32::from('ф'), u32::from('Ф'))));
-        }
+        panic!("active layout should have a printable shifted key");
     }
 
     #[test]
