@@ -123,7 +123,11 @@ impl Ripe {
     fn now() -> Ripe {
         let (started, finished) = crate::host::submissions();
         // Not more than are kept ([`room`]): they would go and be made again.
-        Ripe { started, finished, ahead: ahead().min(SPARES.load(Ordering::Relaxed)) }
+        Ripe::with_limit(started, finished, ahead(), SPARES.load(Ordering::Relaxed))
+    }
+
+    fn with_limit(started: u64, finished: u64, requested: usize, limit: usize) -> Ripe {
+        Ripe { started, finished, ahead: requested.min(limit) }
     }
 
     fn is<B>(self, block: &Block<B>) -> bool {
@@ -654,23 +658,12 @@ mod tests {
         assert_eq!(texture_alignment(true), u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT));
     }
 
-    /// What the pool's letting go of a block relies on: a texture placed in
-    /// a heap holds a reference to it (the heap lives while the texture does,
-    /// whatever the pool drops).
+    /// A live piece keeps its heap in the pool until the placed texture dies.
     #[test]
-    fn a_placed_texture_holds_its_heap() {
+    fn a_live_placed_texture_keeps_its_pool_heap() {
         let Some(host) = crate::host::host() else { return };
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: 1 << 20,
-            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Alignment: 0,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
-        };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        unsafe { host.device.CreateHeap(&desc, &mut heap) }.unwrap();
-        let heap = heap.unwrap();
-        let before = crate::host::references(&heap);
+        static NO_SPARES: AtomicUsize = AtomicUsize::new(0);
+        let mut pool = Pool::new(SPARE, &NO_SPARES);
         let texture_desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Width: 256,
@@ -681,24 +674,36 @@ mod tests {
             SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             ..Default::default()
         };
+        // SAFETY: a valid resource description and device.
+        let info = unsafe { host.device.GetResourceAllocationInfo(0, &[texture_desc]) };
+        assert!(info.SizeInBytes <= BLOCK / 2);
+        let (piece, heap, _) = pool.take(info.SizeInBytes, info.Alignment.max(1), 0, || {
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: BLOCK,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: a valid heap description and device.
+            unsafe { host.device.CreateHeap(&desc, &mut heap) }.unwrap();
+            heap
+        }).unwrap();
         let mut made: Option<ID3D12Resource> = None;
-        // SAFETY: a live heap, a valid description.
+        // SAFETY: the pool retains the heap and this piece is exclusively allocated.
         unsafe {
-            host.device.CreatePlacedResource(
-                &heap,
-                0,
-                &texture_desc,
-                D3D12_RESOURCE_STATE_COMMON,
-                None,
-                &mut made,
-            )
-        }
-        .unwrap();
+            host.device.CreatePlacedResource(&heap, piece.start, &texture_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
+        }.unwrap();
         let made = made.unwrap();
-        let held = crate::host::references(&heap);
-        assert!(held > before, "a placed texture holds no reference to its heap");
+        drop(heap);
+        pool.reclaim(REST, 0, true);
+        assert!(pool.blocks[piece.block].is_some(), "a live piece lost its heap");
+        // SAFETY: the resource remains live through this query.
+        assert_eq!(unsafe { made.GetDesc() }.Width, texture_desc.Width);
         drop(made);
-        assert_eq!(crate::host::references(&heap), before);
+        pool.give(piece, REST);
+        pool.reclaim(2 * REST, 0, true);
+        assert_eq!(pool.blocks(), 0);
     }
 
     #[test]
@@ -737,7 +742,7 @@ mod tests {
     fn limited_texture_reserve_does_not_limit_demand() {
         static LIMIT: AtomicUsize = AtomicUsize::new(8);
         let (limit, _) = pool_limits(Some([100, 10, 0, 0]), true, false, true, false);
-        let ripe = Ripe { started: 0, finished: 0, ahead: 12.min(limit) };
+        let ripe = Ripe::with_limit(0, 0, 12, limit);
         let mut pool = Pool::new(SPARE_KEPT, &LIMIT);
         for _ in 0..20 {
             pool.take_ripe(BLOCK / 64, 1, 0, ripe, || Some(())).unwrap();
@@ -747,6 +752,35 @@ mod tests {
             pool.take_ripe(BLOCK, 1, 0, ripe, || Some(())).unwrap();
         }
         assert!(pool.blocks() > limit);
+    }
+
+    #[test]
+    fn sweep_then_four_placements_do_not_regrow_discarded_reserves() {
+        static LIMIT: AtomicUsize = AtomicUsize::new(8);
+        fn cycle(ahead_limit: usize) -> (Vec<Piece>, usize) {
+            let mut pool = Pool::new(SPARE_KEPT, &LIMIT);
+            let size = BLOCK / 64;
+            pool.take(size, 1, 0, || Some(0)).unwrap();
+            for _ in 0..8 {
+                pool.add(0, 0);
+            }
+            pool.reclaim(0, 8, true);
+            let calls = std::cell::Cell::new(0);
+            let ripe = Ripe::with_limit(0, 0, 12, ahead_limit);
+            let pieces = (0..4).map(|_| {
+                pool.take_ripe(size, 1, 0, ripe, || {
+                    calls.set(calls.get() + 1);
+                    Some(0)
+                }).unwrap().0
+            }).collect();
+            (pieces, calls.get())
+        }
+        let memory = Some([100, 10, 0, 0]);
+        let (texture_limit, _) = pool_limits(memory, true, false, true, false);
+        let fixed = cycle(texture_limit);
+        let previous = cycle(spares(memory, true));
+        assert_eq!(fixed.0, previous.0);
+        assert_eq!((fixed.1, previous.1), (0, 4));
     }
 
     #[test]
