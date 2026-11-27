@@ -2299,43 +2299,59 @@ mod host {
     #[test]
     fn win32_translate_key_maps_unicode_and_modifiers() {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-            MAPVK_VK_TO_CHAR, MapVirtualKeyExW,
+            MapVirtualKeyExW, VkKeyScanExW,
         };
 
-        // Use the test thread's active layout and independently ask Windows
-        // which unshifted character VK_A produces in that layout.
+        // Use the test thread's active layout and find a character pair that
+        // Windows maps to the same key with no modifiers and with Shift.
         // SAFETY: thread 0 returns the current thread's active keyboard layout.
         let hkl = unsafe { GetKeyboardLayout(0) };
-        let scan_a = unsafe { MapVirtualKeyExW(u32::from(b'A'), MAPVK_VK_TO_VSC_EX, hkl) };
-        let mapped = unsafe { MapVirtualKeyExW(u32::from(b'A'), MAPVK_VK_TO_CHAR, hkl) };
-        let plain = [0u8; 256];
-        let (cp, dead) = translate_key(b'A', scan_a, &plain, hkl);
-        let mapped_dead = mapped & 0x8000 != 0;
-        let expected = char::from_u32(mapped & 0x7fff).filter(|&ch| ch != '\0');
-        if let Some(expected) = expected {
-            assert_eq!(cp, u32::from(expected.to_lowercase().next().unwrap()));
-            assert_eq!(dead, mapped_dead);
-
-            let mut shifted = [0u8; 256];
-            shifted[usize::from(VK_SHIFT)] = 0x80;
-            let (cp_shift, dead_shift) = translate_key(b'A', scan_a, &shifted, hkl);
-            if dead {
-                assert_ne!(cp_shift, 0);
-                assert!(char::from_u32(cp_shift).is_some());
-            } else {
-                assert_eq!(cp_shift, u32::from(expected.to_uppercase().next().unwrap()));
-                assert!(!dead_shift);
+        let pair_for = |lower_char: char, upper_char: char| {
+            // SAFETY: valid HKL and BMP characters.
+            let lower = unsafe { VkKeyScanExW(lower_char as u16, hkl) };
+            // SAFETY: as above.
+            let upper = unsafe { VkKeyScanExW(upper_char as u16, hkl) };
+            if lower == -1 || upper == -1 {
+                return None;
             }
-        } else if mapped_dead {
-            // A nonstandard layout can mark a key dead even without a simple
-            // character available from MapVirtualKeyExW.
-            assert!(dead);
-            assert_ne!(cp, 0);
-            assert!(char::from_u32(cp).is_some());
-        } else {
-            // Nonstandard layouts may leave this virtual key unmapped.
-            assert_eq!((cp, dead), (0, false));
-        }
+            let lower = lower as u16;
+            let upper = upper as u16;
+            let (vk, lower_modifiers) = ((lower & 0xff) as u8, (lower >> 8) as u8);
+            let (upper_vk, upper_modifiers) = ((upper & 0xff) as u8, (upper >> 8) as u8);
+            (vk == upper_vk && lower_modifiers == 0 && upper_modifiers == 1)
+                .then_some((vk, lower_char, upper_char))
+        };
+        let known = [('a', 'A'), ('ф', 'Ф')];
+        let pair = known
+            .into_iter()
+            .find_map(|(lower, upper)| pair_for(lower, upper))
+            .or_else(|| {
+                (0x20u32..=0x2fff).filter_map(char::from_u32).find_map(|ch| {
+                    let lower = ch.to_lowercase().collect::<String>();
+                    let upper = ch.to_uppercase().collect::<String>();
+                    let mut lower = lower.chars();
+                    let mut upper = upper.chars();
+                    let (lower, upper) = (lower.next()?, upper.next()?);
+                    if lower != upper && lower.count() == 0 && upper.count() == 0 {
+                        pair_for(lower, upper)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .expect("active keyboard layout should map a printable key with and without Shift");
+        let (vk, lower, upper) = pair;
+        let scan_code = unsafe { MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_VSC_EX, hkl) };
+        let plain = [0u8; 256];
+        let (cp, dead) = translate_key(vk, scan_code, &plain, hkl);
+        assert_eq!(cp, u32::from(lower));
+        assert!(!dead);
+
+        let mut shifted = [0u8; 256];
+        shifted[usize::from(VK_SHIFT)] = 0x80;
+        let (cp_shift, dead_shift) = translate_key(vk, scan_code, &shifted, hkl);
+        assert_eq!(cp_shift, u32::from(upper));
+        assert!(!dead_shift);
 
         // Non-character function key produces code point 0.
         let scan_f1 = unsafe { MapVirtualKeyExW(0x70, MAPVK_VK_TO_VSC_EX, hkl) };
