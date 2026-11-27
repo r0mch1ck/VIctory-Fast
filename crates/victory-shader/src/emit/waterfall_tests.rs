@@ -99,6 +99,21 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
 /// hardware GPU and on WARP (each skipped without a device) and returns,
 /// per one that ran, the UAV's 32 dwords.
 pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec<u32>)> {
+    run_with_table_strides(shader, views, None)
+}
+
+/// Like `run`, with the optional runtime stride/count table bound as a root SRV.
+pub(super) fn run_with_table_strides(
+    shader: &HostShader,
+    views: &[View],
+    strides: Option<&[u32]>,
+) -> Vec<(&'static str, Vec<u32>)> {
+    if strides.is_some() {
+        // Host::root_signature_for sorts root views by (slot, kind).
+        // These fixtures have only t252 in space 1 after the constants.
+        assert!(shader.root_cbvs.is_empty() && shader.root_uavs.is_empty());
+        assert_eq!(shader.root_srvs, [super::SLOT_TABLE_STRIDES]);
+    }
     let samplers = [D3D12_SAMPLER_DESC {
         Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
         AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
@@ -133,12 +148,17 @@ pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec
             assert_eq!(u.root, RootType::Table, "{u:?}");
             ud[u.index as usize] = 0;
         }
+        let mut roots = vec![(0, Root::Constants(ud))];
+        if let Some(strides) = strides {
+
+            roots.push((1, Root::View { srv: true, data: strides.to_vec() }));
+        }
         let words = host
             .dispatch(
                 &root,
                 &pso,
                 &Dispatch {
-                    roots: vec![(0, Root::Constants(ud))],
+                    roots,
                     views,
                     samplers: &samplers,
                     groups: [1, 1, 1],
