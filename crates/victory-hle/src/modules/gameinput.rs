@@ -2298,22 +2298,47 @@ mod host {
 
     #[test]
     fn win32_translate_key_maps_unicode_and_modifiers() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            MAPVK_VK_TO_CHAR, MapVirtualKeyExW,
+        };
+
+        // Use the test thread's active layout and independently ask Windows
+        // which unshifted character VK_A produces in that layout.
         // SAFETY: thread 0 returns the current thread's active keyboard layout.
         let hkl = unsafe { GetKeyboardLayout(0) };
-        let scan_a = unsafe { MapVirtualKeyW(u32::from(b'A'), MAPVK_VK_TO_VSC_EX) };
+        let scan_a = unsafe { MapVirtualKeyExW(u32::from(b'A'), MAPVK_VK_TO_VSC_EX, hkl) };
+        let mapped = unsafe { MapVirtualKeyExW(u32::from(b'A'), MAPVK_VK_TO_CHAR, hkl) };
         let plain = [0u8; 256];
         let (cp, dead) = translate_key(b'A', scan_a, &plain, hkl);
-        assert_eq!(cp, u32::from(b'a'));
-        assert!(!dead);
+        let mapped_dead = mapped & 0x8000 != 0;
+        let expected = char::from_u32(mapped & 0x7fff).filter(|&ch| ch != '\0');
+        if let Some(expected) = expected {
+            assert_eq!(cp, u32::from(expected.to_lowercase().next().unwrap()));
+            assert_eq!(dead, mapped_dead);
 
-        let mut shifted = [0u8; 256];
-        shifted[usize::from(VK_SHIFT)] = 0x80;
-        let (cp_shift, dead_shift) = translate_key(b'A', scan_a, &shifted, hkl);
-        assert_eq!(cp_shift, u32::from(b'A'));
-        assert!(!dead_shift);
+            let mut shifted = [0u8; 256];
+            shifted[usize::from(VK_SHIFT)] = 0x80;
+            let (cp_shift, dead_shift) = translate_key(b'A', scan_a, &shifted, hkl);
+            if dead {
+                assert_ne!(cp_shift, 0);
+                assert!(char::from_u32(cp_shift).is_some());
+            } else {
+                assert_eq!(cp_shift, u32::from(expected.to_uppercase().next().unwrap()));
+                assert!(!dead_shift);
+            }
+        } else if mapped_dead {
+            // A nonstandard layout can mark a key dead even without a simple
+            // character available from MapVirtualKeyExW.
+            assert!(dead);
+            assert_ne!(cp, 0);
+            assert!(char::from_u32(cp).is_some());
+        } else {
+            // Nonstandard layouts may leave this virtual key unmapped.
+            assert_eq!((cp, dead), (0, false));
+        }
 
         // Non-character function key produces code point 0.
-        let scan_f1 = unsafe { MapVirtualKeyW(0x70, MAPVK_VK_TO_VSC_EX) };
+        let scan_f1 = unsafe { MapVirtualKeyExW(0x70, MAPVK_VK_TO_VSC_EX, hkl) };
         assert_eq!(translate_key(0x70, scan_f1, &plain, hkl), (0, false));
     }
 
