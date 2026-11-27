@@ -2010,6 +2010,34 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
         eprintln!("no RDNA card; skipped");
         return;
     }
+    // Fix the options that select these forms, independent of the process
+    // environment. Restore the thread-local choices even if an assertion fails.
+    struct RestoreOptions {
+        rdna: Option<u32>,
+        valu: Option<bool>,
+        rdna_opt: Option<bool>,
+        legacy_opt: Option<bool>,
+        legacy_plain: Option<bool>,
+        fast_rcp: Option<bool>,
+    }
+    impl Drop for RestoreOptions {
+        fn drop(&mut self) {
+            lower::TEST_RDNA.set(self.rdna);
+            lower::TEST_RDNA_VALU_OPT.set(self.valu);
+            lower::TEST_RDNA_OPT.set(self.rdna_opt);
+            lower::TEST_LEGACY_MUL_OPT.set(self.legacy_opt);
+            lower::TEST_LEGACY_MUL_PLAIN.set(self.legacy_plain);
+            lower::TEST_FAST_RCP.set(self.fast_rcp);
+        }
+    }
+    let _restore = RestoreOptions {
+        rdna: lower::TEST_RDNA.replace(Some(0)),
+        valu: lower::TEST_RDNA_VALU_OPT.replace(Some(true)),
+        rdna_opt: lower::TEST_RDNA_OPT.replace(Some(true)),
+        legacy_opt: lower::TEST_LEGACY_MUL_OPT.replace(Some(true)),
+        legacy_plain: lower::TEST_LEGACY_MUL_PLAIN.replace(Some(false)),
+        fast_rcp: lower::TEST_FAST_RCP.replace(Some(true)),
+    };
     const ONE: u16 = 242;
     const MINUS_ONE: u16 = 243;
     let (a, b, c) = (vgpr(1), vgpr(2), vgpr(3));
@@ -2054,7 +2082,6 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
         for bits in [0, super::rdna::ALL] {
             lower::TEST_RDNA.set(Some(bits));
             let shader = build_valu_cs(&body);
-            lower::TEST_RDNA.set(None);
             written.push(shader.dxil.clone());
             let mut all = Vec::new();
             run_cases_on(&shader, &cases, &[("hardware", false)], |_, _, _, r| all.push(r));
