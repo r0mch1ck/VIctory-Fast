@@ -1687,6 +1687,15 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn meter_line_is_due_at_one_second() {
+        use std::time::Duration;
+
+        assert!(!super::Meter::line_due(Duration::from_millis(999)));
+        assert!(super::Meter::line_due(Duration::from_secs(1)));
+        assert!(super::Meter::line_due(Duration::from_secs(1) + Duration::from_nanos(1)));
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
@@ -12752,12 +12761,12 @@ impl Meter {
     }
 
     /// Whether the next frame counted makes the frame-rate line.
-    fn line_due(&self) -> bool {
-        self.since.elapsed() >= std::time::Duration::from_secs(1)
+    fn line_due(elapsed: std::time::Duration) -> bool {
+        elapsed >= std::time::Duration::from_secs(1)
     }
 
     /// Counts a presented frame.
-    fn frame(&mut self, hwnd: HWND) {
+    fn frame(&mut self, hwnd: HWND, elapsed: std::time::Duration) {
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
@@ -12769,8 +12778,7 @@ impl Meter {
         {
             self.copy_stats_frames += 1;
         }
-        let elapsed = self.since.elapsed();
-        if elapsed < std::time::Duration::from_secs(1) {
+        if !Self::line_due(elapsed) {
             return;
         }
         let drawn = crate::draw::drawn();
@@ -13378,8 +13386,9 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             PRESENT_NS.fetch_add(present_t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             showing.next("the frame meter");
-            p.panel.frame(p.meter.line_due());
-            p.meter.frame(p.hwnd);
+            let elapsed = std::time::Instant::now().duration_since(p.meter.since);
+            p.panel.frame(Meter::line_due(elapsed));
+            p.meter.frame(p.hwnd, elapsed);
             showing.end();
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
