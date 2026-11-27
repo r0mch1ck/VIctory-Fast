@@ -332,9 +332,11 @@ impl Recording {
                 self.done.store(true, Release);
                 self.moved.notify_all();
                 drop(inner);
+                // The closed list is ready for submission; recycling the
+                // translated streams can wait for the shared pool lock.
+                crate::queue::line_moved();
                 give_back(kept);
                 STATS[2].fetch_add(1, Relaxed);
-                crate::queue::line_moved();
             }
         }
     }
