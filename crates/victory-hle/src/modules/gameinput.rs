@@ -2298,113 +2298,57 @@ mod host {
 
     #[test]
     fn win32_translate_key_maps_unicode_and_modifiers() {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-            MapVirtualKeyExW, VkKeyScanExW,
-        };
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::MapVirtualKeyExW;
 
-        // Use the test thread's active layout and find a character pair that
-        // Windows maps to the same key with no modifiers and with Shift.
+        // Use the test thread's layout and Windows' direct translation as the oracle.
         // SAFETY: thread 0 returns the current thread's active keyboard layout.
         let hkl = unsafe { GetKeyboardLayout(0) };
-        let pair_for = |lower_char: char, upper_char: char| {
-            // SAFETY: valid HKL and BMP characters.
-            let lower = unsafe { VkKeyScanExW(lower_char as u16, hkl) };
-            // SAFETY: as above.
-            let upper = unsafe { VkKeyScanExW(upper_char as u16, hkl) };
-            if lower == -1 || upper == -1 {
-                return None;
-            }
-            let lower = lower as u16;
-            let upper = upper as u16;
-            let (vk, lower_modifiers) = ((lower & 0xff) as u8, (lower >> 8) as u8);
-            let (upper_vk, upper_modifiers) = ((upper & 0xff) as u8, (upper >> 8) as u8);
-            (vk == upper_vk && lower_modifiers == 0 && upper_modifiers == 1)
-                .then_some((vk, lower_char, upper_char))
-        };
-        let pair_in = |range: std::ops::RangeInclusive<u32>| {
-            let (mut plain, mut shifted) = ([None; 256], [None; 256]);
-            for code_point in range {
-                let Some(ch) = char::from_u32(code_point) else {
-                    continue;
-                };
-                // SAFETY: `ch` is a valid BMP scalar and `hkl` is the current layout.
-                let mapped = unsafe { VkKeyScanExW(ch as u16, hkl) };
-                if mapped == -1 {
-                    continue;
-                }
-                let mapped = mapped as u16;
-                let (vk, modifiers) = ((mapped & 0xff) as usize, (mapped >> 8) as u8);
-                match modifiers {
-                    0 => plain[vk].get_or_insert(ch),
-                    1 => shifted[vk].get_or_insert(ch),
-                    _ => continue,
-                };
-            }
-            plain.iter().zip(shifted).enumerate().find_map(|(vk, (lower, upper))| {
-                Some((vk as u8, (*lower)?, upper?))
-            })
-        };
-        let known = [('a', 'A'), ('ф', 'Ф')];
-        let pair = known
-            .into_iter()
-            .find_map(|(lower, upper)| pair_for(lower, upper))
-            .or_else(|| pair_in(0x20..=0x7e))
-            .or_else(|| pair_in(0x20..=0xd7ff))
-            .or_else(|| pair_in(0xe000..=0xfffd));
-        let plain = [0u8; 256];
-        if let Some((vk, lower, upper)) = pair {
-            let scan_code = unsafe { MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_VSC_EX, hkl) };
-            let (cp, dead) = translate_key(vk, scan_code, &plain, hkl);
-            assert_eq!(cp, u32::from(lower));
-            assert!(!dead);
-
-            let mut shifted = [0u8; 256];
-            shifted[usize::from(VK_SHIFT)] = 0x80;
-            let (cp_shift, dead_shift) = translate_key(vk, scan_code, &shifted, hkl);
-            assert_eq!(cp_shift, u32::from(upper));
-            assert!(!dead_shift);
-        } else {
-            // Some unusual layouts expose no directly mappable printable pair.
-            // Compare the wrapper with the raw API for a neutral and Shift state.
-            let vk = b'A';
-            let scan_code = unsafe { MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_VSC_EX, hkl) };
-            let direct = |state: &[u8; 256]| {
-                let mut buffer = [0u16; 8];
-                // SAFETY: valid state, output buffer, scan code and current HKL.
-                let ret = unsafe {
-                    ToUnicodeEx(
-                        u32::from(vk),
-                        scan_code & 0xff,
-                        state.as_ptr(),
-                        buffer.as_mut_ptr(),
-                        buffer.len() as i32,
-                        0x4,
-                        hkl,
-                    )
-                };
-                if ret == -1 {
-                    (char::decode_utf16(buffer.iter().take_while(|&&u| u != 0).copied())
-                        .next()
-                        .and_then(Result::ok)
-                        .map_or(0, u32::from), true)
-                } else if ret > 0 {
-                    (char::decode_utf16(buffer[..(ret as usize).min(buffer.len())].iter().copied())
-                        .next()
-                        .and_then(Result::ok)
-                        .map_or(0, u32::from), false)
-                } else {
-                    (0, false)
-                }
-            };
-            assert_eq!(translate_key(vk, scan_code, &plain, hkl), direct(&plain));
-            let mut shifted = plain;
-            shifted[usize::from(VK_SHIFT)] = 0x80;
-            assert_eq!(translate_key(vk, scan_code, &shifted, hkl), direct(&shifted));
-        }
-
-        // Non-character function key produces code point 0.
         let scan_f1 = unsafe { MapVirtualKeyExW(0x70, MAPVK_VK_TO_VSC_EX, hkl) };
-        assert_eq!(translate_key(0x70, scan_f1, &plain, hkl), (0, false));
+        assert_eq!(translate_key(0x70, scan_f1, &[0; 256], hkl), (0, false));
+        let direct = |vk: u8, scan: u32, state: &[u8; 256]| {
+            let mut out = [0u16; 2];
+            // SAFETY: valid state, output buffer, scan code and current HKL.
+            let ret = unsafe {
+                ToUnicodeEx(
+                    u32::from(vk),
+                    scan & 0xff,
+                    state.as_ptr(),
+                    out.as_mut_ptr(),
+                    2,
+                    0x4,
+                    hkl,
+                )
+            };
+            if ret == 1 {
+                char::from_u32(u32::from(out[0]))
+                    .filter(|ch| !ch.is_control())
+                    .map(u32::from)
+            } else {
+                None
+            }
+        };
+        let plain = [0u8; 256];
+        let mut shifted = plain;
+        shifted[usize::from(VK_SHIFT)] = 0x80;
+        let mut checked = None;
+        for vk in (0x41u8..=0x5a).chain(0x30..=0x39).chain(0xba..=0xe2) {
+            let scan = unsafe { MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_VSC_EX, hkl) };
+            if let (Some(lower), Some(upper)) = (direct(vk, scan, &plain), direct(vk, scan, &shifted))
+                && lower != upper
+            {
+                assert_eq!(translate_key(vk, scan, &plain, hkl), (lower, false));
+                assert_eq!(translate_key(vk, scan, &shifted, hkl), (upper, false));
+                checked = Some((vk, lower, upper));
+                break;
+            }
+        }
+        let language = hkl as usize & 0xffff;
+        assert!(checked.is_some(), "active layout should have a printable shifted key");
+        if language == 0x0409 {
+            assert_eq!(checked, Some((b'A', u32::from('a'), u32::from('A'))));
+        } else if language == 0x0419 {
+            assert_eq!(checked, Some((b'A', u32::from('ф'), u32::from('Ф'))));
+        }
     }
 
     #[test]
