@@ -37,37 +37,37 @@ const SPARE_KEPT: usize = 64;
 const STAGING_KEPT: usize = 8;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
+static STAGING_SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
-    let limit = spares(memory, crate::host::keep_freed() && !pressure);
-    SPARES.store(limit, Ordering::Relaxed);
+    let (texture_limit, staging_limit) = pool_limits(
+        memory,
+        crate::host::keep_freed(),
+        pressure,
+        crate::residency::limited_host_ram(),
+        crate::residency::critical_commit(),
+    );
+    SPARES.store(texture_limit, Ordering::Relaxed);
+    STAGING_SPARES.store(staging_limit, Ordering::Relaxed);
     let tick = now();
-    // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
     if let Ok(mut pool) = TEXTURES.try_lock() {
-        let texture_limit = if crate::residency::limited_host_ram() {
-            limit.min(8)
-        } else {
-            limit
-        };
         pool.reclaim(tick, texture_limit, true);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = if crate::residency::critical_commit() {
-            0
-        } else if pressure {
-            1
-        } else if crate::residency::limited_host_ram() {
-            limit.min(2)
-        } else {
-            limit.min(STAGING_KEPT)
-        };
         pool.reclaim(tick, staging_limit, true);
     }
+}
+
+fn pool_limits(memory: Option<[u64; 4]>, keep: bool, pressure: bool, limited_ram: bool, critical: bool) -> (usize, usize) {
+    let limit = spares(memory, keep && !pressure);
+    let texture = if limited_ram { limit.min(8) } else { limit };
+    let staging = if critical { 0 } else if pressure { 1 } else if limited_ram { limit.min(2) } else { limit.min(STAGING_KEPT) };
+    (texture, staging)
 }
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
@@ -206,11 +206,12 @@ struct Pool<B> {
     spare: usize,
     most: usize,
     retry_growth_at: u64,
+    limit: &'static AtomicUsize,
 }
 
 impl<B: Clone> Pool<B> {
-    const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0 }
+    const fn new(most: usize, limit: &'static AtomicUsize) -> Pool<B> {
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, limit }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -312,7 +313,7 @@ impl<B: Clone> Pool<B> {
     /// Makes the pieces that rested long enough free, and lets go of empty
     /// blocks past [`SPARE`].
     fn rested(&mut self, now: u64) {
-        self.reclaim(now, SPARES.load(Ordering::Relaxed), false);
+        self.reclaim(now, self.limit.load(Ordering::Relaxed), false);
     }
 
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
@@ -353,8 +354,8 @@ struct Upload(ID3D12Resource, *mut u8);
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
 unsafe impl Send for Upload {}
 
-static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
-static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
+static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT, &SPARES));
+static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT, &STAGING_SPARES));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -723,8 +724,34 @@ mod tests {
     }
 
     #[test]
+    fn texture_and_staging_limits_follow_memory_policy() {
+        let generous = Some([100, 10, 0, 0]);
+        assert_eq!(pool_limits(generous, true, false, true, false), (8, 2));
+        assert_eq!(pool_limits(generous, true, false, false, false), (64, 8));
+        assert_eq!(pool_limits(generous, true, true, true, false), (2, 1));
+        assert_eq!(pool_limits(generous, true, true, true, true), (2, 0));
+        assert_eq!(pool_limits(None, true, false, true, false), (2, 2));
+    }
+
+    #[test]
+    fn limited_texture_reserve_does_not_limit_demand() {
+        static LIMIT: AtomicUsize = AtomicUsize::new(8);
+        let (limit, _) = pool_limits(Some([100, 10, 0, 0]), true, false, true, false);
+        let ripe = Ripe { started: 0, finished: 0, ahead: 12.min(limit) };
+        let mut pool = Pool::new(SPARE_KEPT, &LIMIT);
+        for _ in 0..20 {
+            pool.take_ripe(BLOCK / 64, 1, 0, ripe, || Some(())).unwrap();
+        }
+        assert_eq!(pool.blocks(), 9); // one used and eight reserved
+        for _ in 0..10 {
+            pool.take_ripe(BLOCK, 1, 0, ripe, || Some(())).unwrap();
+        }
+        assert!(pool.blocks() > limit);
+    }
+
+    #[test]
     fn a_failed_block_is_not_retried_for_each_small_upload() {
-        let mut pool: Pool<u32> = Pool::new(2);
+        let mut pool: Pool<u32> = Pool::new(2, &SPARES);
         let calls = std::cell::Cell::new(0);
         let refuse = || { calls.set(calls.get() + 1); None };
         for size in [704008, 179720, 179720, 24080, 48648, 524288, 89616, 351760] {
@@ -736,7 +763,7 @@ mod tests {
 
     #[test]
     fn budget_tick_reclaims_idle_blocks_without_reusing_live_or_resting_pieces() {
-        let mut pool = Pool::new(STAGING_KEPT);
+        let mut pool = Pool::new(STAGING_KEPT, &STAGING_SPARES);
         let (held, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(1)).unwrap();
         let (resting, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(2)).unwrap();
         pool.give(resting, 0);
@@ -758,7 +785,7 @@ mod tests {
 
     #[test]
     fn pieces_never_overlap_and_rest_before_they_are_used_again() {
-        let mut pool: Pool<u32> = Pool::new(SPARE);
+        let mut pool: Pool<u32> = Pool::new(SPARE, &SPARES);
         let made = std::cell::Cell::new(0);
         let make = || {
             made.set(made.get() + 1);
@@ -788,13 +815,13 @@ mod tests {
         assert_eq!(pool.blocks(), blocks.min(SPARE));
         // Too big for a block, and a block that cannot be made.
         assert!(pool.take(BLOCK, 65536, 30, make).is_none());
-        let mut none: Pool<u32> = Pool::new(SPARE);
+        let mut none: Pool<u32> = Pool::new(SPARE, &SPARES);
         assert!(none.take(65536, 65536, 0, || None).is_none());
     }
 
     #[test]
     fn pieces_come_from_blocks_older_than_the_lists_that_run() {
-        let mut pool: Pool<u64> = Pool::new(SPARE_KEPT);
+        let mut pool: Pool<u64> = Pool::new(SPARE_KEPT, &SPARES);
         let made = std::cell::Cell::new(0);
         let make = || {
             made.set(made.get() + 1);
