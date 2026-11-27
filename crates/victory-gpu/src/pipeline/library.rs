@@ -1040,6 +1040,17 @@ mod tests {
         assert!(!dir.path().join(NEXT_FILE).exists());
     }
 
+    #[test]
+    fn newer_save_replaces_a_pending_library_before_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("snapshot.tmp");
+        std::fs::write(dir.path().join(LIBRARY_FILE), b"old").unwrap();
+        std::fs::write(dir.path().join(NEXT_FILE), b"pending A").unwrap();
+        std::fs::write(&tmp, b"new B").unwrap();
+        replace_library(dir.path(), &tmp).unwrap();
+        assert_eq!(Blob::of(dir.path()).bytes(), b"new B");
+    }
+
     /// The bytes at `at` of the pattern the test below writes.
     fn pattern(at: usize, out: &mut [u8]) {
         for (i, word) in out.chunks_exact_mut(4).enumerate() {
