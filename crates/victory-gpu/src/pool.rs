@@ -253,7 +253,10 @@ impl<B: Clone> Pool<B> {
         if found.is_none() && ripe.ahead > 0 {
             // The one that has been there the longest.
             let mut unripe: Vec<(u64, usize)> =
-                self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
+                self.blocks.iter().enumerate().filter_map(|(i, b)| {
+                    let block = b.as_ref()?;
+                    (!ripe.is(block)).then_some((block.made, i))
+                }).collect();
             unripe.sort_unstable();
             found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
         }
@@ -853,6 +856,21 @@ mod tests {
         assert!(none.take(65536, 65536, 0, || None).is_none());
     }
 
+    #[test]
+    fn fallback_selects_oldest_fitting_unripe_block_with_stable_ties() {
+        static LIMIT: AtomicUsize = AtomicUsize::new(8);
+        let mut pool = Pool::new(SPARE_KEPT, &LIMIT);
+        for (memory, made) in [(10, 0), (11, 5), (20, 9), (21, 7), (22, 7)] {
+            pool.add(memory, made);
+        }
+        // Both ripe blocks have no room; the remaining three are unripe.
+        for block in &mut pool.blocks[..2] {
+            assert_eq!(block.as_mut().unwrap().free.take(BLOCK, 1), Some(0));
+        }
+        let ripe = Ripe { started: 10, finished: 5, ahead: 1 };
+        let (piece, memory, _) = pool.take_ripe(4096, 1, 0, ripe, || panic!("unexpected growth")).unwrap();
+        assert_eq!((piece.block, piece.start, memory), (3, 0, 21));
+    }
     #[test]
     fn pieces_come_from_blocks_older_than_the_lists_that_run() {
         let mut pool: Pool<u64> = Pool::new(SPARE_KEPT, &SPARES);
