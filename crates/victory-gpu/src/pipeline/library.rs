@@ -213,15 +213,23 @@ impl Blob {
         let next = dir.join(NEXT_FILE);
         if next.exists() && std::fs::rename(&next, &path).is_err() {
             tracing::warn!("the host pipeline library saved last could not take the old one's place");
+            // The pending file is newer even if the old name is locked.
+            if let Some(blob) = Self::read(&next) {
+                return blob;
+            }
         }
+        Self::read(&path).unwrap_or(Blob::None)
+    }
+
+    fn read(path: &std::path::Path) -> Option<Blob> {
         if mapped()
-            && let Some(file) = Mapped::open(&path)
+            && let Some(file) = Mapped::open(path)
         {
-            return Blob::Mapped(file);
+            return Some(Blob::Mapped(file));
         }
-        match std::fs::read(&path) {
-            Ok(bytes) if !bytes.is_empty() => Blob::Held(bytes),
-            _ => Blob::None,
+        match std::fs::read(path) {
+            Ok(bytes) if !bytes.is_empty() => Some(Blob::Held(bytes)),
+            _ => None,
         }
     }
 
@@ -779,11 +787,11 @@ pub(crate) fn save(now: bool) {
             let _call = call("serialise", "the whole library");
             if let Err(e) = serialise(&library.library, &tmp, size) {
                 tracing::warn!(error = %e, "host pipeline library not serialised");
+                USED_CHANGED.store(true, Ordering::Relaxed);
                 let _ = std::fs::remove_file(&tmp);
                 return;
             }
             library.added.store(0, Ordering::Relaxed);
-            SAVED.store(size as u64, Ordering::Relaxed);
             size
         }
     };
@@ -796,7 +804,13 @@ pub(crate) fn save(now: bool) {
         .cloned()
         .collect();
     let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
+    if bytes > 0 && library_written.is_err() {
+        // Retry serialization and publication; stores may have happened since
+        // the snapshot, so do not reset their counter.
+        library.added.fetch_add(1, Ordering::Relaxed);
+    }
     if bytes > 0 && library_written.is_ok() {
+        SAVED.store(bytes as u64, Ordering::Relaxed);
         // In place unless the system refused and the new one waits beside it.
         let in_place = !dir.join(NEXT_FILE).exists();
         if in_place && VIEW[0].load(Ordering::Relaxed) != 0 {
@@ -828,7 +842,10 @@ pub(crate) fn save(now: bool) {
             started_early = EARLY.load(Ordering::Relaxed),
             "host pipeline library saved"
         ),
-        Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
+        Err(e) => {
+            USED_CHANGED.store(true, Ordering::Relaxed);
+            tracing::warn!(error = %e, "host pipeline library not saved");
+        }
     }
 }
 
@@ -851,14 +868,20 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
     std::fs::write(tmp, &bytes)
 }
 
-/// Renames the written library `tmp` over the library's file in `dir`. This
-/// run may have that file mapped: Windows 11 replaces a mapped file, and
+/// Publishes the written library `tmp` through the pending name, then tries
+/// to rename it over the library's file in `dir`. This run may have that
+/// file mapped: Windows 11 replaces a mapped file, and
 /// the mapping goes on reading the old one for as long as a handle on it
 /// is open ([`holds`]; with none, only the pages in memory at that moment
 /// stay: the rest read as zeros). Where a system refuses, the new library
 /// is left beside it as [`NEXT_FILE`] for the next start.
 fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<()> {
-    std::fs::rename(tmp, dir.join(LIBRARY_FILE)).or_else(|_| std::fs::rename(tmp, dir.join(NEXT_FILE)))
+    // Publish through the pending name first. Otherwise a stale pending
+    // snapshot could overwrite a newer library on the next start.
+    let next = dir.join(NEXT_FILE);
+    std::fs::rename(tmp, &next)?;
+    let _ = std::fs::rename(&next, dir.join(LIBRARY_FILE));
+    Ok(())
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
@@ -1038,6 +1061,44 @@ mod tests {
         // The next start reads the new one, wherever the save left it.
         assert_eq!(Blob::of(dir.path()).bytes(), &new[..]);
         assert!(!dir.path().join(NEXT_FILE).exists());
+    }
+
+    #[test]
+    fn newer_save_replaces_a_pending_library_before_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("snapshot.tmp");
+        std::fs::write(dir.path().join(LIBRARY_FILE), b"old").unwrap();
+        std::fs::write(dir.path().join(NEXT_FILE), b"pending A").unwrap();
+        std::fs::write(&tmp, b"new B").unwrap();
+        replace_library(dir.path(), &tmp).unwrap();
+        assert_eq!(Blob::of(dir.path()).bytes(), b"new B");
+    }
+
+    #[test]
+    fn pending_library_is_read_when_old_file_cannot_be_replaced() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LIBRARY_FILE);
+        std::fs::write(&path, b"old").unwrap();
+        let _lock = std::fs::OpenOptions::new().read(true).share_mode(3).open(&path).unwrap();
+        let tmp = dir.path().join("snapshot.tmp");
+        std::fs::write(&tmp, b"new").unwrap();
+        replace_library(dir.path(), &tmp).unwrap();
+        assert_eq!(Blob::of(dir.path()).bytes(), b"new");
+    }
+
+    #[test]
+    fn failed_pending_publication_preserves_previous_and_staged_files() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let next = dir.path().join(NEXT_FILE);
+        std::fs::write(&next, b"previous").unwrap();
+        let _lock = std::fs::OpenOptions::new().read(true).share_mode(3).open(&next).unwrap();
+        let tmp = dir.path().join("snapshot.tmp");
+        std::fs::write(&tmp, b"new").unwrap();
+        assert!(replace_library(dir.path(), &tmp).is_err());
+        assert_eq!(std::fs::read(&next).unwrap(), b"previous");
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"new");
     }
 
     /// The bytes at `at` of the pattern the test below writes.
