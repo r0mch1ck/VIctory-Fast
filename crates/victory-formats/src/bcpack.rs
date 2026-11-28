@@ -591,8 +591,7 @@ fn lanes_slice_impl<const N: usize, const PER: usize>(
                 std::array::from_fn(|j| &t.models[usize::from(lanes[j].model)]);
             let mut x = [0u32; N];
             let mut left = [0u32; N];
-            // Slot 16 is a dummy sink for the branchless 8-byte arbiter when <8 lanes want a byte.
-            let mut latch = [0u8; 17];
+            let mut latch = [0u8; N];
             let mut out = [0u8; N];
             let mut rec = [0u8; N];
             let mut rec0 = [0u8; N];
@@ -671,20 +670,20 @@ fn lanes_slice_impl<const N: usize, const PER: usize>(
                     out_mask |= produced_out;
                     need_mask = (need_mask & stalled_mask) | ((!has_latch) & active);
 
-                    // Phase 2: zero-branch 8-byte round arbiter across all lanes.
+                    // Phase 2: give up to 8 bytes to waiting lanes in lane order.
                     let waiting_mask = out_mask & done;
                     let want_mask = need_mask & !waiting_mask;
                     let taken = (want_mask.count_ones() as usize).min(ROUND_BYTES);
                     let mut wm = want_mask;
-                    // SAFETY: `fast <= avail_rounds` guarantees `cursor + ROUND_BYTES <= src.len()`.
-                    // `(wm | (1 << 16)).trailing_zeros()` is in `0..N` when `wm != 0` and `16`
-                    // (dummy sink slot in `latch: [u8; 17]`) when `wm == 0`.
+                    // SAFETY: `fast` guarantees `cursor + ROUND_BYTES <= src.len()`.
+                    // Each iteration clears one of `want_mask`'s bits. There are at
+                    // least `taken` bits, and each identifies a lane in `0..N`.
                     unsafe {
                         let src_ptr = src.as_ptr().add(cursor);
-                        for k in 0..ROUND_BYTES {
-                            let j = (wm | (1u32 << 16)).trailing_zeros() as usize;
+                        for k in 0..taken {
+                            let j = wm.trailing_zeros() as usize;
                             *latch.get_unchecked_mut(j) = *src_ptr.add(k);
-                            wm &= wm.wrapping_sub(1);
+                            wm &= wm - 1;
                         }
                     }
                     cursor += taken;
