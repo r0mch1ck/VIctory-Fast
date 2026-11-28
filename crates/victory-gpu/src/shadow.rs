@@ -380,21 +380,26 @@ const GPU_ONLY_MAX_RESETS: u32 = 4;
 /// so Mode-1 pure-GPU buffers can promote cleanly once steady-state begins (`ARCH-05`).
 const GPU_ONLY_BOOT_GRACE_FRAME: u64 = 600;
 
-/// `VICTORY_GPU_ONLY_COPYBACK`: `1` (default ON with Mode-1 `PAGE_NOACCESS`
-/// hardware tripwire) promotes `>= min_mb` card buffers with 0 CPU uploads
-/// during warmup; `0` disables; `2` also promotes `>= min_mb` card buffers
-/// whose CPU-uploaded and GPU-fetched 64 KiB pieces are disjoint.
+/// `VICTORY_GPU_ONLY_COPYBACK`: `0` (default) keeps normal copyback;
+/// explicit `1` promotes `>= min_mb` card buffers with 0 CPU uploads during
+/// warmup, and explicit `2` also promotes buffers whose CPU-uploaded and
+/// GPU-fetched 64 KiB pieces are disjoint.
+fn gpu_only_mode_choice(value: Option<&str>, upcheck: bool) -> u8 {
+    if upcheck {
+        return 0;
+    }
+    match value.map(str::trim) {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    }
+}
+
 pub(crate) fn gpu_only_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
-        if crate::host::upcheck::on() {
-            return 0;
-        }
-        match std::env::var("VICTORY_GPU_ONLY_COPYBACK").as_deref().map(str::trim) {
-            Ok("0") => 0,
-            Ok("2") => 2,
-            _ => 1,
-        }
+        let value = std::env::var("VICTORY_GPU_ONLY_COPYBACK").ok();
+        gpu_only_mode_choice(value.as_deref(), crate::host::upcheck::on())
     })
 }
 
@@ -1776,6 +1781,20 @@ mod card_tests {
             joined_piece_runs(rev),
             [CardSpan { from: 0x0400, to: 0x3000, first: 0, pieces: 1, skew: 0 }]
         );
+    }
+
+    #[test]
+    fn gpu_only_copyback_requires_explicit_mode_and_upcheck_disables_it() {
+        use super::gpu_only_mode_choice;
+        assert_eq!(gpu_only_mode_choice(None, false), 0);
+        for value in ["0", "", "3", "garbage"] {
+            assert_eq!(gpu_only_mode_choice(Some(value), false), 0);
+        }
+        assert_eq!(gpu_only_mode_choice(Some(" 1 "), false), 1);
+        assert_eq!(gpu_only_mode_choice(Some("2"), false), 2);
+        for value in [None, Some("0"), Some("1"), Some("2")] {
+            assert_eq!(gpu_only_mode_choice(value, true), 0);
+        }
     }
 
     #[test]
