@@ -1862,7 +1862,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
                 }
             }
         }
-        std::sync::Arc::new(spans.into_values().collect::<Vec<_>>())
+        std::sync::Arc::new(spans.values().cloned().collect::<Vec<_>>())
     } else {
         shadow_spans.clone()
     };
@@ -1894,13 +1894,15 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         found.push((shadow.clone(), *from, (*to).min(*from + shadow.left(*from))));
     }
     *unwatched = next_unwatched;
-    // Release the old snapshot before its ordered intra-frame additions.
-    let old_snapshot = std::mem::replace(shadow_spans, snapshot.clone());
-    drop(old_snapshot);
-    shadow_extras.clear();
-    shadow_members.clear();
-    shadow_members.extend(snapshot.iter().map(|(s, _, _)| (std::sync::Arc::as_ptr(s) as usize, ())));
-    ranges.dirty = false;
+    if ranges.dirty {
+        // Release the old snapshot before its ordered intra-frame additions.
+        let old_snapshot = std::mem::replace(shadow_spans, snapshot.clone());
+        drop(old_snapshot);
+        shadow_extras.clear();
+        shadow_members.clear();
+        shadow_members.extend(snapshot.iter().map(|(s, _, _)| (std::sync::Arc::as_ptr(s) as usize, ())));
+        ranges.dirty = false;
+    }
     drop(kept);
     #[cfg(feature = "diagnostics")]
     let refreshed = std::time::Instant::now();
