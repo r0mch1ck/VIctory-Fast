@@ -1265,6 +1265,10 @@ mod tests {
     use super::*;
     use crate::object::{S_OK, slot};
 
+    #[cfg(windows)]
+    #[path = "pipeline/bound_bench.rs"]
+    mod bound_bench;
+
     fn shaders(p: This) -> Vec<(&'static str, Vec<u8>)> {
         pipeline(p)
             .shaders()
