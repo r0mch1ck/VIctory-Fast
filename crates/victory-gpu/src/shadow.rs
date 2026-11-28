@@ -2329,43 +2329,97 @@ const NOT_WATCHED: u8 = 2;
 /// Watched, not by the kernel but by the guards, when last asked about.
 const GUARDED: u8 = 3;
 
-// Check the edge first so a nearby difference does not scan a large window.
-// Equal interiors are compared in wider windows to reduce per-chunk overhead.
-const DIFF_EDGE: usize = 32;
-const DIFF_WINDOW: usize = 1024;
+// Fixed-size comparisons keep the common short and edge-difference paths cheap.
+const DIFF_CHUNK: usize = 32;
+#[cfg(target_arch = "x86_64")]
+const AVX2_MIN_LEN: usize = 2048;
 
 /// Where `a` and `b` first differ within their common length.
 fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
     let len = a.len().min(b.len());
-    let edge = len.min(DIFF_EDGE);
-    if a[..edge] != b[..edge] {
-        return a[..edge].iter().zip(&b[..edge]).position(|(x, y)| x != y);
-    }
-    let mut offset = edge;
-    for (x, y) in a[edge..len].chunks(DIFF_WINDOW).zip(b[edge..len].chunks(DIFF_WINDOW)) {
-        if x != y {
-            return x.iter().zip(y).position(|(x, y)| x != y).map(|i| offset + i);
+    #[cfg(target_arch = "x86_64")]
+    if len >= AVX2_MIN_LEN {
+        let (a_edge, _) = a[..len].as_chunks::<DIFF_CHUNK>();
+        let (b_edge, _) = b[..len].as_chunks::<DIFF_CHUNK>();
+        if a_edge[0] != b_edge[0] {
+            return a_edge[0].iter().zip(&b_edge[0]).position(|(x, y)| x != y);
         }
-        offset += x.len();
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: the runtime check establishes AVX2, and the slices are equally sized.
+            return unsafe { difference_avx2(&a[DIFF_CHUNK..len], &b[DIFF_CHUNK..len], false) }
+                .map(|i| i + DIFF_CHUNK);
+        }
     }
-    None
+    first_difference_portable(&a[..len], &b[..len])
 }
 
 /// Where `a` and `b` last differ within their common length.
 fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
     let len = a.len().min(b.len());
-    let edge = len.saturating_sub(DIFF_EDGE);
-    if a[edge..len] != b[edge..len] {
-        return a[edge..len].iter().zip(&b[edge..len]).rposition(|(x, y)| x != y).map(|i| edge + i);
-    }
-    let mut end = edge;
-    for (x, y) in a[..edge].rchunks(DIFF_WINDOW).zip(b[..edge].rchunks(DIFF_WINDOW)) {
-        end -= x.len();
-        if x != y {
-            return x.iter().zip(y).rposition(|(x, y)| x != y).map(|i| end + i);
+    #[cfg(target_arch = "x86_64")]
+    if len >= AVX2_MIN_LEN {
+        let start = len - DIFF_CHUNK;
+        let a_edge = a[start..len].first_chunk::<DIFF_CHUNK>().unwrap();
+        let b_edge = b[start..len].first_chunk::<DIFF_CHUNK>().unwrap();
+        if a_edge != b_edge {
+            return a_edge.iter().zip(b_edge).rposition(|(x, y)| x != y).map(|i| start + i);
+        }
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: the runtime check establishes AVX2, and the slices are equally sized.
+            return unsafe { difference_avx2(&a[..start], &b[..start], true) };
         }
     }
-    None
+    last_difference_portable(&a[..len], &b[..len])
+}
+
+fn first_difference_portable(a: &[u8], b: &[u8]) -> Option<usize> {
+    let len = a.len().min(b.len());
+    let (a_chunks, a_tail) = a[..len].as_chunks::<DIFF_CHUNK>();
+    let (b_chunks, b_tail) = b[..len].as_chunks::<DIFF_CHUNK>();
+    let (offset, a, b) = match a_chunks.iter().zip(b_chunks).position(|(x, y)| x != y) {
+        Some(i) => (i * DIFF_CHUNK, &a_chunks[i][..], &b_chunks[i][..]),
+        None => (len - a_tail.len(), a_tail, b_tail),
+    };
+    a.iter().zip(b).position(|(x, y)| x != y).map(|i| offset + i)
+}
+
+fn last_difference_portable(a: &[u8], b: &[u8]) -> Option<usize> {
+    let len = a.len().min(b.len());
+    let (a_chunks, a_tail) = a[..len].as_chunks::<DIFF_CHUNK>();
+    let (b_chunks, b_tail) = b[..len].as_chunks::<DIFF_CHUNK>();
+    if let Some(i) = a_tail.iter().zip(b_tail).rposition(|(x, y)| x != y) {
+        return Some(len - a_tail.len() + i);
+    }
+    let chunk = a_chunks.iter().zip(b_chunks).rposition(|(x, y)| x != y)?;
+    a_chunks[chunk].iter().zip(&b_chunks[chunk]).rposition(|(x, y)| x != y)
+        .map(|i| chunk * DIFF_CHUNK + i)
+}
+
+/// `a` and `b` have equal lengths; the caller has checked AVX2 support.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn difference_avx2(a: &[u8], b: &[u8], reverse: bool) -> Option<usize> {
+    use std::arch::x86_64::{_mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
+    let mut offset = if reverse { a.len() } else { 0 };
+    while if reverse { offset >= DIFF_CHUNK } else { a.len() - offset >= DIFF_CHUNK } {
+        if reverse { offset -= DIFF_CHUNK; }
+        // SAFETY: each load is fully inside both equal-length slices, including unaligned addresses.
+        let mask = unsafe {
+            let x = _mm256_loadu_si256(a.as_ptr().add(offset).cast());
+            let y = _mm256_loadu_si256(b.as_ptr().add(offset).cast());
+            !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(x, y)) as u32)
+        };
+        if mask != 0 {
+            let i = if reverse { 31 - mask.leading_zeros() } else { mask.trailing_zeros() };
+            return Some(offset + i as usize);
+        }
+        if !reverse { offset += DIFF_CHUNK; }
+    }
+    if reverse {
+        last_difference_portable(&a[..offset], &b[..offset])
+    } else {
+        first_difference_portable(&a[offset..], &b[offset..]).map(|i| offset + i)
+    }
 }
 #[cfg(test)]
 mod difference_tests {
@@ -2396,7 +2450,7 @@ mod difference_tests {
 
     #[test]
     fn differences_across_large_windows_and_unaligned_slices() {
-        for len in [31, 32, 33, 1023, 1024, 1025, 1055, 1056, 1057, 4096, 65537] {
+        for len in [31, 32, 33, 1023, 1024, 1025, 1055, 1056, 1057, 2047, 2048, 2049, 4096, 65537] {
             let storage: Vec<u8> = (0..len + 3).map(|i| (i * 7 + 3) as u8).collect();
             let a = &storage[1..1 + len];
             let mut b = a.to_vec();
