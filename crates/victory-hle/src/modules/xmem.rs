@@ -1361,19 +1361,21 @@ impl Shown {
         }
     }
 
-    /// Where the title sees the page at `slice`: addresses and bytes.
-    fn at(&self, slice: &Slice) -> Vec<(usize, usize)> {
+    /// Visits every title address showing this page, including aliases.
+    fn for_each_address(&self, slice: &Slice, mut visit: impl FnMut(usize)) {
         let section = Arc::as_ptr(&slice.section) as usize;
-        let mut out: Vec<(usize, usize)> =
-            self.pages.get(&(section, slice.index)).into_iter().flatten().map(|&at| (at, PAGE)).collect();
+        if let Some(addresses) = self.pages.get(&(section, slice.index)) {
+            for &at in addresses {
+                visit(at);
+            }
+        }
         if let Some(views) = self.long.get(&section) {
             for &(base, len, index) in views {
                 if (index..index + len / PAGE).contains(&slice.index) {
-                    out.push((base + (slice.index - index) * PAGE, PAGE));
+                    visit(base + (slice.index - index) * PAGE);
                 }
             }
         }
-        out
     }
 }
 
@@ -1937,7 +1939,10 @@ pub(crate) fn pages_shown(pages: &[usize], offset: usize, len: usize) -> Vec<(us
         numbers.iter().filter_map(|n| table.pages.get(n)).cloned().collect()
     };
     let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
-    let mut at: Vec<(usize, usize)> = slices.iter().flat_map(|slice| shown.at(slice)).collect();
+    let mut at = Vec::new();
+    for slice in &slices {
+        shown.for_each_address(slice, |base| at.push((base, PAGE)));
+    }
     at.sort_unstable();
     at
 }
@@ -2041,18 +2046,19 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
             // The bytes of this page that the write covers.
             let lo = if i == 0 { offset % PAGE } else { 0 };
             let hi = (end - (first + i) * PAGE).min(PAGE);
-            pieces.extend(shown.at(slice).into_iter().map(|(at, _)| (at + lo, hi - lo)));
+            shown.for_each_address(slice, |at| pieces.push((at + lo, hi - lo)));
         }
     }
     pieces.sort_unstable();
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    for (at, bytes) in pieces {
-        match runs.last_mut() {
-            Some((start, n)) if *start + *n == at => *n += bytes,
-            _ => runs.push((at, bytes)),
+    pieces.dedup_by(|next, previous| {
+        if previous.0 + previous.1 == next.0 {
+            previous.1 += next.1;
+            true
+        } else {
+            false
         }
-    }
-    runs
+    });
+    pieces
 }
 
 /// DirectStorage has put bytes `[offset, offset + len)` of `pages` into
