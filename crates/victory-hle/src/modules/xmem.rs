@@ -4527,27 +4527,23 @@ mod tests {
         shown.note(0x2000_0000, long_len, &slice_b);
         assert_eq!(shown.long.len(), 2);
 
+        let addresses = |shown: &Shown, slice: &Slice| {
+            let mut visited = Vec::new();
+            shown.for_each_address(slice, |address| visited.push(address));
+            visited
+        };
+        assert_eq!(addresses(&shown, &slice_a), [0x1000_0000]);
         assert_eq!(
-            shown.at(&Slice { section: sec_a.clone(), index: 1 }),
-            vec![(0x1000_0000, PAGE)]
+            addresses(&shown, &Slice { section: sec_a.clone(), index: SHORT + 2 }),
+            [0x1000_0000 + (SHORT + 1) * PAGE]
         );
-        assert_eq!(
-            shown.at(&Slice { section: sec_a.clone(), index: SHORT + 2 }),
-            vec![(0x1000_0000 + (SHORT + 1) * PAGE, PAGE)]
-        );
-        assert!(shown.at(&Slice { section: sec_a.clone(), index: 0 }).is_empty());
-        assert_eq!(
-            shown.at(&Slice { section: sec_b.clone(), index: 0 }),
-            vec![(0x2000_0000, PAGE)]
-        );
+        assert!(addresses(&shown, &Slice { section: sec_a.clone(), index: 0 }).is_empty());
+        assert_eq!(addresses(&shown, &slice_b), [0x2000_0000]);
 
         shown.forget(0x1000_0000, long_len, &slice_a);
         assert_eq!(shown.long.len(), 1);
-        assert!(shown.at(&Slice { section: sec_a.clone(), index: 1 }).is_empty());
-        assert_eq!(
-            shown.at(&Slice { section: sec_b.clone(), index: 0 }),
-            vec![(0x2000_0000, PAGE)]
-        );
+        assert!(addresses(&shown, &slice_a).is_empty());
+        assert_eq!(addresses(&shown, &slice_b), [0x2000_0000]);
 
         shown.forget(0x2000_0000, long_len, &slice_b);
         assert!(shown.long.is_empty());
