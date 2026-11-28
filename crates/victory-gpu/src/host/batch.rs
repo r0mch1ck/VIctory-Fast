@@ -408,3 +408,58 @@
         assert_eq!((b.pre_from, b.pre_to), (0x2_0200, 0x2_0300));
         assert_eq!((b.all_from, b.all_to), (0x2_0200, 0x2_0300));
     }
+
+    #[test]
+    fn sweep_worker_tick_is_non_blocking_and_joins_cleanly() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let caller_tid = std::thread::current().id();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let runs = Arc::new(AtomicU64::new(0));
+        let worker_tid = Arc::new(std::sync::Mutex::new(None));
+
+        let runs_bg = Arc::clone(&runs);
+        let tid_bg = Arc::clone(&worker_tid);
+        let worker = super::SweepWorker::spawn("victory-sweep-test", move || {
+            *tid_bg.lock().unwrap() = Some(std::thread::current().id());
+            let n = runs_bg.fetch_add(1, Ordering::AcqRel) + 1;
+            if n == 1 {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+            }
+        })
+        .expect("spawn sweep worker");
+
+        // First tick wakes the background worker without blocking the caller.
+        let t0 = std::time::Instant::now();
+        let seq1 = worker.tick();
+        assert_eq!(seq1, 1);
+        assert!(t0.elapsed() < std::time::Duration::from_millis(50));
+
+        // Wait until the worker is blocked inside sweep #1, then issue more ticks
+        // and verify they return immediately without blocking on the busy worker.
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("worker started sweep #1");
+        let t1 = std::time::Instant::now();
+        let seq2 = worker.tick();
+        let seq3 = worker.tick();
+        assert_eq!((seq2, seq3), (2, 3));
+        assert!(t1.elapsed() < std::time::Duration::from_millis(50));
+        assert_eq!(worker.completed(), 0);
+
+        // Release sweep #1; worker coalesces pending ticks (2..=3) and completes seq 3.
+        release_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while worker.completed() < seq3 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(worker.completed(), seq3);
+        assert!(runs.load(Ordering::Acquire) >= 2);
+        assert_ne!(*worker_tid.lock().unwrap(), Some(caller_tid));
+
+        // Explicit shutdown + drop must join cleanly without hanging.
+        worker.shutdown();
+    }
