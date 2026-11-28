@@ -2052,23 +2052,29 @@ fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
 fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     skip.sort_unstable();
     let mut out = Vec::new();
+    visit_outside(from, to, &skip, |a, b| out.push((a, b)));
+    out
+}
+
+/// Visits the gaps within one piece. Callers with several pieces can sort
+/// their common exclusion list once and reuse it for each piece.
+fn visit_outside(from: usize, to: usize, sorted_skip: &[(usize, usize)], mut visit: impl FnMut(usize, usize)) {
     let mut at = from;
-    for (a, b) in skip {
-        if b <= at {
-            continue;
-        }
+    for &(a, b) in sorted_skip {
         if a >= to {
             break;
         }
+        if b <= at {
+            continue;
+        }
         if a > at {
-            out.push((at, a));
+            visit(at, a);
         }
         at = at.max(b);
     }
     if at < to {
-        out.push((at, to));
+        visit(at, to);
     }
-    out
 }
 
 #[cfg(test)]
@@ -2138,6 +2144,23 @@ mod relay_tests {
         assert_eq!(outside(10, 50, vec![(0, 10), (50, 60)]), vec![(10, 50)]);
         assert_eq!(outside(10, 50, vec![(30, 35), (0, 12), (34, 40), (48, 99)]), vec![(12, 30), (40, 48)]);
         assert_eq!(outside(10, 50, vec![(0, 99)]), vec![]);
+    }
+
+    #[test]
+    fn landing_reuses_exclusions_across_pieces_in_any_order() {
+        let mut skip = [(12, 20), (8, 13), (37, 40), (43, 53), (31, 31)];
+        skip.sort_unstable();
+        let mut out = Vec::new();
+        for (lo, hi, expected) in [
+            (34, 45, &[(0, 3), (6, 9)][..]),
+            (4, 23, &[(0, 4), (16, 19)][..]),
+            (10, 19, &[][..]),
+            (22, 34, &[(0, 9), (9, 12)][..]),
+        ] {
+            out.clear();
+            super::visit_outside(lo, hi, &skip, |a, b| out.push((a - lo, b - lo)));
+            assert_eq!(out.as_slice(), expected);
+        }
     }
 
     /// A model of a copy in the PC's memory under the relay: the card
@@ -7170,13 +7193,15 @@ impl Shadow {
             return 0;
         }
         let (from, to) = pieces.iter().fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.1)));
-        let skip: Vec<(usize, usize)> = {
+        let mut skip: Vec<(usize, usize)> = {
             let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
             let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
             let mut skip: Vec<(usize, usize)> = dirty.iter().copied().filter(|&(a, b)| a < to && b > from).collect();
             sent.near(fetched_after, from, to, &mut skip);
             skip
         };
+        skip.sort_unstable();
+        let mut scratch = Vec::new();
         let mut put = 0;
         for &(lo, hi, now) in pieces {
             if lo >= hi || hi > self.len as usize {
@@ -7185,15 +7210,21 @@ impl Shadow {
             if !self.ensure_staging_committed(lo, hi) {
                 continue;
             }
-            let near: Vec<(usize, usize)> = skip.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
-            let parts: Vec<(usize, usize)> = outside(lo, hi, near).into_iter().map(|(a, b)| (a - lo, b - lo)).collect();
+            let whole = [(0, hi - lo)];
+            let parts = if skip.is_empty() {
+                &whole[..]
+            } else {
+                scratch.clear();
+                visit_outside(lo, hi, &skip, |a, b| scratch.push((a - lo, b - lo)));
+                &scratch[..]
+            };
             // SAFETY: inside the mapping (checked above), in a range
             // declared and not done with, which no refresh writes; the
             // title's bytes are kept out by the lock; the caller's.
             // Where title memory is not mapped the CPU's side keeps what
             // the card wrote, as before.
             let merged =
-                unsafe { crate::land::piece(self.start as usize + lo, now as *const u8, self.data.add(lo), &parts, true, notes, self) };
+                unsafe { crate::land::piece(self.start as usize + lo, now as *const u8, self.data.add(lo), parts, true, notes, self) };
             self.walls_merged(hi - lo, merged as usize);
             if merged > 0 {
                 self.note_landing(lo, hi);
