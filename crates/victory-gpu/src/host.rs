@@ -2818,6 +2818,8 @@ pub(crate) struct HostList {
     list6: OnceLock<Option<ID3D12GraphicsCommandList6>>,
     /// Cached `ID3D12GraphicsCommandList7` interface (for Enhanced Barriers).
     list7: OnceLock<Option<ID3D12GraphicsCommandList7>>,
+    /// Separate interface cache for guest barrier groups and sync commands.
+    group_list7: OnceLock<Option<ID3D12GraphicsCommandList7>>,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -6962,6 +6964,7 @@ impl Host {
             list1: OnceLock::new(),
             list6: OnceLock::new(),
             list7: OnceLock::new(),
+            group_list7: OnceLock::new(),
             deferred: Mutex::default(),
             scratch: Mutex::default(),
             states: Mutex::default(),
@@ -9805,11 +9808,16 @@ impl HostList {
         self.list6.get_or_init(|| self.list.cast().ok()).as_ref()
     }
 
-    /// Keeps the interface for this list or remembers that it is unsupported.
-    /// Other query errors leave the cache empty so the next call can retry.
     #[inline]
     pub(crate) fn list7(&self) -> Option<&ID3D12GraphicsCommandList7> {
-        if let Some(cached) = self.list7.get() {
+        self.list7.get_or_init(|| self.list.cast().ok()).as_ref()
+    }
+
+    /// Guest sync and barrier groups retry transient interface errors.
+    /// Stateful helpers select their barrier mode independently.
+    #[inline]
+    pub(crate) fn group_list7(&self) -> Option<&ID3D12GraphicsCommandList7> {
+        if let Some(cached) = self.group_list7.get() {
             return cached.as_ref();
         }
         let interface = match self.list.cast() {
@@ -9817,7 +9825,7 @@ impl HostList {
             Err(err) if err.code() == windows::Win32::Foundation::E_NOINTERFACE => None,
             Err(_) => return None,
         };
-        self.list7.get_or_init(|| interface).as_ref()
+        self.group_list7.get_or_init(|| interface).as_ref()
     }
 
     /// Returns `ID3D12GraphicsCommandList7` when the host device supports

@@ -2607,7 +2607,7 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                 }
             }
             if enhanced_groups_enabled(list)
-                && let Some(list7) = list.list7()
+                && let Some(list7) = list.group_list7()
             {
                 if let SyncPlan::Barrier {
                     desc,
@@ -3288,7 +3288,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     {
         with_state(this, |_, state| state.synced());
         if enhanced_groups_enabled(list)
-            && let Some(list7) = list.list7()
+            && let Some(list7) = list.group_list7()
         {
             emit_parsed_barrier_groups(list, list7, count, groups);
             return;
