@@ -82,6 +82,21 @@ pub(super) fn own_bits_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_OWN_BITS").is_none_or(|v| v != "0"))
 }
 
+/// Whether `FrontBackTrack` uses 2 pure HW `FORCE_OPAQUE` passes against the HostHeap
+/// twin-slot cull-enabled Mirror TLAS (`VICTORY_NATIVE_RT_MIRROR_TLAS=0` disables and falls
+/// back to 3-pass `fbt_mask_split`; on by default when `raw_views() != 0`, `ARCH-13`).
+/// Part of the translation: [`host_settings`] keys on it.
+pub(in crate::emit) fn native_rt_mirror_tlas_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NATIVE_RT_MIRROR_TLAS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_NATIVE_RT_MIRROR_TLAS").is_none_or(|v| v != "0")
+    })
+}
+
 /// What the translator was told of the host and active optimization switches,
 /// for a cache's key: the widest wave, the view heap's limit, where the raw
 /// twins of its views start, what it writes for the console's own hardware,
@@ -98,7 +113,8 @@ pub fn host_settings() -> [u32; 5] {
         | (u32::from(super::super::native_rt_twopass_state()) << 8)
         | (u32::from(super::super::native_rt_fno_mode() & 0x3) << 9)
         | (u32::from(super::super::native_rt_no_hoist_anyhit()) << 11)
-        | (u32::from(super::super::native_rt_fbt_split_mask()) << 12);
+        | (u32::from(super::super::native_rt_fbt_split_mask()) << 12)
+        | (u32::from(native_rt_mirror_tlas_on()) << 20);
     [
         host_max_wave(),
         super::super::shader::view_heap_limit(),
@@ -150,6 +166,7 @@ thread_local! {
     pub(in crate::emit) static TEST_NATIVE_RT_NO_HOIST_ANYHIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test hook for [`super::super::native_rt_fbt_split_mask`], for its thread only.
     pub(in crate::emit) static TEST_NATIVE_RT_FBT_SPLIT_MASK: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    pub(in crate::emit) static TEST_NATIVE_RT_MIRROR_TLAS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]

@@ -39,6 +39,7 @@ mod signature;
 mod formats;
 mod settings;
 mod run;
+mod init;
 #[cfg(test)]
 mod tests;
 pub(super) use lanes::{
@@ -70,6 +71,9 @@ pub(super) use settings::{
 };
 #[cfg(test)]
 use settings::TEST_FORCE_ANYHIT;
+pub(super) use settings::native_rt_mirror_tlas_on;
+#[cfg(test)]
+pub(super) use settings::TEST_NATIVE_RT_MIRROR_TLAS;
 pub use settings::{host_settings, set_host_max_wave, set_host_rdna};
 use signature::*;
 
@@ -391,14 +395,14 @@ struct Lower<'a> {
     dead_lds_writes: HashSet<Site>,
     /// Whether any lifted `RayLoop` is a `RayLoopKind::AnyHit`.
     has_anyhit_loop: bool,
-    /// Pre-allocated `RayQuery` handles indexed by lifted `rq_group`.
+    /// Pre-allocated `RayQuery` handles indexed by lifted `rq_group` (1 handle per group, `ARCH-14`).
     ray_queries: Vec<V>,
-    /// Optional Pass 1 opaque-only (`CULL_NON_OPAQUE`) `RayQuery` handle per `rq_group`.
-    ray_queries_opaque: Vec<Option<V>>,
     /// IR blocks belonging to a lifted `AnyHit` body, mapped to their `ray_loops` index.
     ray_anyhit_blocks: HashMap<usize, usize>,
-    /// Speculative Pass 1 vs Pass 2 `i1` PHI per `ray_loops` index for `FORCE_NON_OPAQUE` `AnyHit`.
-    ray_anyhit_spec_phi: HashMap<usize, V>,
+    /// `true` while lowering Pass 1's out-of-loop `Committed*` `AnyHit` body for an un-fused `fno_spec` loop.
+    ray_anyhit_pass1: bool,
+    /// Pass 1 `(p1_tail_blk, p1_next_vals)` saved per `ray_loops` index for un-fused `fno_spec` loops.
+    ray_fno_spec_p1: HashMap<usize, (usize, Vec<V>)>,
     /// Cached candidate metadata loads per `(loop_idx, ir_block, kind, num_dwords)`.
     cand_meta_cache: HashMap<(usize, usize, super::rayquery_lift::RayMetaKind, usize), Vec<V>>,
     /// Entry IR blocks of lifted `RayLoop`s per `rq_group`, for dominance/invalidation checks.
@@ -408,16 +412,30 @@ struct Lower<'a> {
     /// Per-`rq_group` `alloca i32` tracking the active `tlas_meta_base` when a group
     /// merges multiple distinct TLASes (e.g. Near + Far) feeding `TriFetchBasis*`.
     ray_group_tlas_slot: Vec<Option<V>>,
+    /// Per-`rq_group` `alloca i32` slots `(q2_hit_slot, q1_field_slots)` used when two-pass loops
+    /// share a non-dominated post-loop `committed_meta_loads` block (`TwoPassQ1::Live` removed).
+    ray_group_early_slots: Vec<Option<(V, HashMap<super::rayquery_lift::EarlyQ1Field, V>)>>,
     /// `tlas_load` site indexed by `ray_loops` index.
     ray_loop_tlas_load: Vec<Site>,
     /// Unique owning `ray_loops` index for post-loop `committed_meta_loads` sites.
     ray_meta_owner: HashMap<Site, usize>,
-    /// Post-loop two-pass predicates and optional early-extracted Pass 1 fields per `ray_loops` index.
+    /// Post-loop two-pass predicates and early-extracted Pass 1 fields per `ray_loops` index.
     two_pass_post: HashMap<usize, (usize, super::rayquery_lift::TwoPassPost)>,
-    /// Cached `(CommittedStatus(rq) == 1, CommittedStatus(q1) == 1)` per `(rq_group, ir_block)`.
-    committed_status_cache: HashMap<(usize, usize), (V, V)>,
     /// Cached post-loop `committed_meta_loads` per `(rq_group, ir_block, kind, num_dwords)`.
     committed_meta_cache: HashMap<(usize, usize, super::rayquery_lift::RayMetaKind, usize), Vec<V>>,
+    /// Shared decoded normal `[nx_f32, ny_f32, nz_f32]` cache per `(rq_group, ir_block)` so paired
+    /// `TriFetchBasisT`/`TriFetchBasisB` and `DirectNormalSub` share 1 `t251` lookup (`ARCH-14`).
+    committed_normal_cache: HashMap<(usize, usize), [V; 3]>,
+    /// Direct-normal substitution fetch trigger site -> `(rq_group, negate, out_vals)`.
+    direct_normal_fetch: HashMap<Site, (usize, bool)>,
+    /// `TriFetch*` load sites suppressed by matched [`DirectNormalSub`]s.
+    direct_normal_dead: HashSet<Site>,
+    /// Direct-normal output instruction site -> `(fetch_site, out_val, component)`.
+    direct_normal_out: HashMap<Site, (Site, Value, usize)>,
+    /// Computed `±N` `i32` bit patterns keyed by `DirectNormalSub::fetch_site`.
+    direct_normal_vals: HashMap<Site, [V; 3]>,
+    /// Cached HostHeap twin-slot Mirror TLAS handles (`ARCH-13`) keyed by `(target_blk, load)`.
+    mirror_tlas_handles: HashMap<(usize, Site), V>,
     /// Lazy candidate triangle queries (`RayT`, `Bary`, `FrontFace`) materialized on demand,
     /// storing `(anyhit_bridge_blk, rq, ci)`.
     cand_inputs: HashMap<Value, (usize, V, super::rayquery_lift::CandidateInput)>,
@@ -510,477 +528,6 @@ fn dead_bvh_lds_writes(
 }
 
 impl<'a> Lower<'a> {
-    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
-        let p = x.p;
-        let mut phi_at = HashMap::new();
-        for (b, block) in p.blocks.iter().enumerate() {
-            for (i, phi) in block.phis.iter().enumerate() {
-                phi_at.insert(phi.value, (b, i));
-            }
-        }
-        let mut s = Shader::new(x.native.stage == HwStage::Ps);
-        s.inputs = x.inputs.clone();
-        s.outputs = x.outputs.clone();
-        let scalar: HashMap<Site, Address> = x.res.scalar.iter().copied().collect();
-        let ray_loops = if super::native_rt_active() {
-            super::rayquery_lift::find_ray_loops(p, x.st, x.res, &scalar)
-        } else {
-            Vec::new()
-        };
-        let ray_entries: HashSet<usize> = ray_loops.iter().map(|rl| rl.entry_block).collect();
-        let ray_skipped: HashSet<usize> = ray_loops
-            .iter()
-            .flat_map(|rl| rl.skipped_blocks.iter().copied())
-            .collect();
-        let dead_lds_writes = dead_bvh_lds_writes(p, &ray_entries, &ray_skipped);
-        let dead_bvh_lds = dead_lds_writes.is_some();
-        let has_anyhit_loop = ray_loops
-            .iter()
-            .any(|rl| matches!(rl.kind, super::rayquery_lift::RayLoopKind::AnyHit(_)))
-            || {
-                #[cfg(test)]
-                {
-                    TEST_FORCE_ANYHIT.get()
-                }
-                #[cfg(not(test))]
-                {
-                    false
-                }
-            };
-        let insts = || p.blocks.iter().flat_map(|b| &b.insts);
-        let live_insts = || {
-            p.blocks
-                .iter()
-                .enumerate()
-                .filter(|(b, _)| !ray_entries.contains(b) && !ray_skipped.contains(b))
-                .flat_map(|(_, blk)| &blk.insts)
-        };
-        let writes_uavs = insts().any(|i| {
-            matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
-                && (i.name().contains("store") || i.name().contains("atomic"))
-        });
-        let mut console_lanes = false;
-        // LDS accesses get a group barrier each (a console wave split in two host waves)
-        let mut split_lds = false;
-        // with `split_lds`, LDS accesses in lane branches: the blocks every lane runs, and
-        // where the host waves meet around those branches (`lds_meetings`)
-        let mut lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)> = None;
-        // a console wave64 program in two host waves of 32 (`exchange`)
-        let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
-        // a console wave64 program lowered to 32-lane host waves
-        let mut split_wave = false;
-        // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
-        let mut halves: Option<u32> = None;
-        if let StageIo::Cs(cs) = x.native.io {
-            s.threads = Some(cs.threads);
-            s.lds_dwords = if dead_bvh_lds { 0 } else { cs.lds_bytes() / 4 };
-            // Code reading other lanes needs the console's wave size and
-            // lane order; so do lane masks read as numbers, and LDS shared
-            // within one wave, where the console compiler leaves out barriers.
-            console_lanes = live_insts().any(|i| {
-                let n = i.name();
-                n.starts_with("ds_swizzle")
-                    || n.contains("permute")
-                    || n.starts_with("v_permlane")
-                    || n.starts_with("v_mbcnt")
-                    || matches!(n, "v_readlane_b32" | "v_writelane_b32")
-                    || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
-                    || reads_mask_as_data(x.st, i)
-            }) || lane_constant_masks(x.st)
-                // (a branch the wave takes together asks the wave)
-                || !x.st.wide.is_empty();
-            let mut wave = if x.native.wave64 { 64 } else { 32 };
-            let group = cs.threads.iter().product::<u32>();
-            let one_wave = group <= wave;
-            // On AMD RDNA, a Wave64 shader with a lifted `AnyHit` loop — or any eligible
-            // compute shader under opt-in `VICTORY_RDNA_WAVE32=1|2` — prefers Wave32 via
-            // the exact barrier-free paths only (`!crosses` in mode 1, plus `wave_local`
-            // idiom under `with_local_waves` in mode 2 / AnyHit); never `split_lds`, LDS
-            // exchange, or `LOCAL_ANY`. If exact Wave32 does not apply, keep Wave64 cleanly.
-            let lds_safe_w32 = s.lds_dwords == 0
-                || group <= 32
-                || (super::rdna_opt_on() && lds_barrier_safe(p, x.st, group));
-            let rdna_mode = super::rdna_wave32();
-            let rdna_anyhit_wave32 =
-                host_rdna() != 0 && x.native.wave64 && has_anyhit_loop && host_max_wave() != 32;
-            let rdna_compute_wave32 = host_rdna() != 0
-                && x.native.wave64
-                && rdna_mode != 0
-                && host_max_wave() != 32
-                && lds_safe_w32;
-            let rdna_wave32 = rdna_anyhit_wave32 || rdna_compute_wave32;
-            let rdna_allow_local = rdna_anyhit_wave32 || (rdna_compute_wave32 && rdna_mode >= 2);
-            // A host whose waves are at most 32 lanes (NVIDIA) refuses `WaveSize(64)`. A console
-            // wave64 program whose cross-lane code stays inside 32-lane halves – DPP rows,
-            // `ds_swizzle`, `v_permlane16` / `v_permlanex16`, which the ISA confines there – runs
-            // exactly in waves of 32: the thread relabelling makes each host wave one half of a
-            // console wave (lanes 32k..32k+31). Not when it crosses halves (`v_mbcnt`,
-            // `v_readlane`, `v_writelane`, `ds_(b)permute`, masks as numbers or lane-constant
-            // masks), nor when LDS may be shared within the console wave without barriers (a
-            // group over 32 threads with LDS): those still need 64-lane waves.
-            if wave == 64
-                && (host_max_wave() == 32 || rdna_wave32)
-                && (console_lanes || one_wave && s.lds_dwords > 0)
-            {
-                let crosses = live_insts().any(|i| {
-                    let n = i.name();
-                    n.starts_with("v_mbcnt")
-                        || matches!(n, "v_readlane_b32" | "v_writelane_b32")
-                        || n.starts_with("ds_permute")
-                        || n.starts_with("ds_bpermute")
-                        || reads_mask_as_data(x.st, i)
-                }) || lane_constant_masks(x.st)
-                    || !x.st.wide.is_empty();
-                if !crosses && lds_safe_w32 {
-                    wave = 32;
-                } else if rdna_wave32 {
-                    // Never emit exchange, split_lds barriers, or LOCAL_ANY on RDNA: engage
-                    // Wave32 only when `emit` verified `wave_local` and invoked `with_local_waves`.
-                    if rdna_allow_local && LOCAL_WAVES.get() && !LOCAL_ANY.get() && lds_safe_w32 {
-                        wave = 32;
-                        exchange = Some((s.lds_dwords, group <= 32, vec![false; p.blocks.len()]));
-                    }
-                } else {
-                    // (Groups of several console waves too: each console wave is two host
-                    // waves, which exchange through their own pair of dwords.)
-                    // LDS the console shares within its one wave without barriers: split into
-                    // two waves of 32, a group barrier before every LDS access keeps their order
-                    // – where every thread of the group gets there (no lane branch around it,
-                    // no guard), else a barrier would hang the group
-                    let lds = |i: &Inst| {
-                        matches!(i.fields, Fields::Ds { .. })
-                            && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
-                    };
-                    if let Some(all) = all_lane_blocks(x.st) {
-                        let ok = p.blocks.iter().enumerate().all(|(b, blk)| {
-                            blk.insts.iter().all(|inst| {
-                                !lds(inst) || all.get(b).copied().unwrap_or(false)
-                            })
-                        });
-                        let mut lds_ok = !(s.lds_dwords > 0 && group > 32) || ok;
-                        if !lds_ok && let Some(meet) = lds_meetings(p, x.st, &all) {
-                            lds_meet = Some((all.clone(), meet));
-                            lds_ok = true;
-                        }
-                        if !lds_ok {
-                            // (the blocks whose LDS accesses not every lane runs: with the
-                            // branches around them taken wave-wide they get their barriers)
-                            for (b, blk) in p.blocks.iter().enumerate() {
-                                if !all.get(b).copied().unwrap_or(false) && blk.insts.iter().any(lds) {
-                                    need(b);
-                                }
-                            }
-                        }
-                        if lds_ok {
-                            wave = 32;
-                            split_lds = s.lds_dwords > 0 && group > 32;
-                            if crosses {
-                                // lanes 32..63 are the other host wave: masks, lane reads and lane
-                                // numbers go through two exchange dwords past the program's LDS
-                                exchange = Some((s.lds_dwords, group <= 32, all));
-                                s.lds_dwords += 2 * group.div_ceil(64);
-                            }
-                        }
-                    }
-                }
-                // `VICTORY_WAVE_WHY=1`: why a program keeps 64-lane waves (one line per reason)
-                if wave == 64 && std::env::var_os("VICTORY_WAVE_WHY").is_some() {
-                    let mut why: Vec<&str> = Vec::new();
-                    for i in live_insts() {
-                        let n = i.name();
-                        let r = if n.starts_with("v_mbcnt") {
-                            "v_mbcnt"
-                        } else if n == "v_readlane_b32" {
-                            "v_readlane"
-                        } else if n == "v_writelane_b32" {
-                            "v_writelane"
-                        } else if n.starts_with("ds_permute") || n.starts_with("ds_bpermute") {
-                            "ds_(b)permute"
-                        } else if reads_mask_as_data(x.st, i) {
-                            "mask as data"
-                        } else {
-                            continue;
-                        };
-                        if !why.contains(&r) {
-                            why.push(r);
-                        }
-                    }
-                    if lane_constant_masks(x.st) {
-                        why.push("lane-constant mask");
-                    }
-                    if s.lds_dwords > 0 && group > 32 {
-                        why.push("LDS in a group over 32");
-                        match all_lane_blocks(x.st) {
-                            None => why.push("an indirect exit"),
-                            Some(all) if lds_meetings(p, x.st, &all).is_none() => {
-                                why.push("an LDS read and write in one lane-branch region")
-                            }
-                            Some(_) => {}
-                        }
-                    }
-                    why.sort_unstable();
-                    eprintln!("WAVE64-WHY group={group} lds={} [{}]", s.lds_dwords > 0, why.join(", "));
-                }
-            }
-            if wave == 32 && x.native.wave64 && (console_lanes || one_wave && s.lds_dwords > 0) {
-                split_wave = true;
-                // AMD RDNA assigns consecutive `flattenedThreadIdInGroup` lanes to each
-                // Wave32, so no LDS counter + barrier + atomic prologue (`wave_base`) is needed.
-                if !(host_rdna() != 0 && super::rdna_opt_on()) {
-                    // console threads go to host waves in the order the waves take them (`wave_base`)
-                    halves = Some(s.lds_dwords);
-                    s.lds_dwords += 1;
-                }
-            }
-            if console_lanes || one_wave && s.lds_dwords > 0 {
-                s.wave_size = Some(wave);
-            } else if rdna_wave32 {
-                s.wave_size = Some(32);
-            }
-        }
-        // The title's barriers a thread of the group may never reach, which
-        // leaves the others waiting on the host: those in blocks some lanes
-        // do not run, and all of them in a program with a loop closed by a
-        // plain jump (a lane still in it at the iteration limit leaves the
-        // program there, `abort_block`).
-        let fence_only: HashSet<usize> = if super::group_sync() == 1
-            && insts().any(|i| i.name() == "s_barrier")
-        {
-            let order = crate::ir::reverse_postorder(&p.blocks);
-            let mut place = vec![usize::MAX; p.blocks.len()];
-            for (n, &b) in order.iter().enumerate() {
-                place[b] = n;
-            }
-            let back = |from: usize, to: usize| {
-                let at = |b: usize| place.get(b).copied().unwrap_or(usize::MAX);
-                at(from) != usize::MAX && at(to) <= at(from)
-            };
-            let cut_short = x
-                .st
-                .exits
-                .iter()
-                .enumerate()
-                .any(|(b, e)| matches!(*e, LaneExit::Jump(t) if back(b, t)));
-            let all = all_lane_blocks(x.st);
-            (0..p.blocks.len())
-                .filter(|&b| p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier"))
-                .filter(|&b| {
-                    cut_short
-                        || all
-                            .as_ref()
-                            .is_none_or(|all| !all.get(b).copied().unwrap_or(false))
-                })
-                .collect()
-        } else {
-            HashSet::new()
-        };
-        let mut no_barrier = HashSet::new();
-        if let StageIo::Ms(ms) = &x.native.io {
-            s.prims = x.prims.clone();
-            s.threads = Some([ms.threads, 1, 1]);
-            s.lds_dwords = ms.lds_bytes.div_ceil(4);
-            s.mesh = Some(super::shader::Mesh {
-                max_vertices: ms.max_vertices,
-                max_primitives: ms.max_primitives,
-                topology: ms.topology,
-            });
-            // Barriers order the lanes' LDS accesses; the console's
-            // allocation request needs them too, but the host does not. One
-            // lane sends that request, and what it dominates (the path for
-            // counts out of range) runs in that lane alone, so its barrier
-            // would hang the host.
-            let order = crate::ir::reverse_postorder(&p.blocks);
-            let mut index = vec![usize::MAX; p.blocks.len()];
-            for (n, &b) in order.iter().enumerate() {
-                index[b] = n;
-            }
-            let idom = crate::ir::idoms(&p.blocks, &order, &index);
-            let alloc: Vec<usize> = (0..p.blocks.len())
-                .filter(|&b| {
-                    p.blocks[b].insts.iter().any(|i| {
-                        i.name() == "s_sendmsg"
-                            && matches!(i.fields, Fields::Sopp { imm } if imm & 0xF == GS_ALLOC_REQ)
-                    })
-                })
-                .collect();
-            for &b in &order {
-                let mut d = b;
-                let dominated = loop {
-                    if alloc.contains(&d) {
-                        break true;
-                    }
-                    if idom[d] == d || idom[d] == usize::MAX {
-                        break false;
-                    }
-                    d = idom[d];
-                };
-                if ms.lds_bytes == 0 || dominated {
-                    no_barrier.insert(b);
-                }
-            }
-        }
-        let entry = s.entry;
-        Lower {
-            s,
-            x,
-            bad,
-            lane_fail: HashMap::new(),
-            vals: HashMap::new(),
-            floats: HashMap::new(),
-            fp16_halves: HashMap::new(),
-            block: vec![None; p.blocks.len()],
-            cur: 0,
-            body_entry: entry,
-            partial_active: None,
-            bools: HashMap::new(),
-            lane_bits: HashMap::new(),
-            phi_at,
-            mask_phis: HashMap::new(),
-            pending_masks: Vec::new(),
-            data_phis: Vec::new(),
-            read_phis: HashSet::new(),
-            stale: HashSet::new(),
-            coherent: HashSet::new(),
-            root_copy: None,
-            page_there: None,
-            ordered: if x.native.stage == HwStage::Ps {
-                ordered_section(p)
-            } else {
-                HashSet::new()
-            },
-            params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
-            user_data: None,
-            user_reads: BTreeMap::new(),
-            half_views: Default::default(),
-            halves_only: Default::default(),
-            samplers: Vec::new(),
-            descriptors: x
-                .res
-                .descriptors
-                .iter()
-                .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
-                .collect(),
-            scalar,
-            exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
-            interps: {
-                let mut m: HashMap<Site, &Interp> = x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
-                // A first half whose result is also read as data (an f16 second half keeps
-                // the other half of its dst, PS_DeferredTextured): evaluated as the pair it
-                // starts. Approximate for those other bits (P0 + i P10 on the console); a
-                // first half only the second half reads is gone before lowering.
-                // Only in the second translation of a program the first
-                // one refused for it ([`with_first_half_pairs`]).
-                if FIRST_HALF_PAIRS.get() && std::env::var_os("VICTORY_FIRST_HALF").is_none_or(|v| v != "0") {
-                    for (_, i) in &x.io.interps {
-                        if let Interp::Interpolated { first, .. } = i {
-                            for s in first {
-                                m.entry(*s).or_insert(i);
-                            }
-                        }
-                    }
-                }
-                m
-            },
-            handles: HashMap::new(),
-            strides: HashMap::new(),
-            edges: HashMap::new(),
-            exported: vec![false; p.blocks.len()],
-            rpo: vec![usize::MAX; p.blocks.len()],
-            idom: vec![usize::MAX; p.blocks.len()],
-            tail: vec![None; p.blocks.len()],
-            writes_uavs,
-            barrier_modes: HashMap::new(),
-            #[cfg(test)]
-            emitted_barriers: Vec::new(),
-            div_scale_vals: HashSet::new(),
-            #[cfg(test)]
-            arcp_fdivs: 0,
-            #[cfg(test)]
-            collapsed_fdivs: 0,
-            src0: None,
-            console_lanes,
-            split_lds,
-            lds_meet,
-            local: exchange.is_some() && LOCAL_WAVES.get(),
-            local_ok: false,
-            local_any: LOCAL_ANY.get(),
-            uniform: match &exchange {
-                Some((_, false, all)) if !LOCAL_WAVES.get() => {
-                    lane_uniform(p, x.st, all, split_lds && super::group_sync() != 0)
-                }
-                _ => HashSet::new(),
-            },
-            own_bits: match &exchange {
-                Some((_, false, _)) if !LOCAL_WAVES.get() && own_bits_on() => {
-                    super::own_bits::find(p, x.st, std::env::var_os("VICTORY_WAVE_WHY").is_some())
-                }
-                _ => Default::default(),
-            },
-            exchange,
-            clane: None,
-            pair: None,
-            split_wave,
-            halves,
-            wave_base: None,
-            needs_heap_buffers: false,
-            flat: None,
-            mesh_alloc_plan: None,
-            mesh_counts: None,
-            no_barrier,
-            fence_only,
-            half_outputs: half_outputs(&x.native.io, &x.outputs),
-            mask_data: match x.native.stage {
-                HwStage::Cs => MaskData::Console,
-                HwStage::Ps | HwStage::Vs => MaskData::Host,
-                _ => MaskData::None,
-            },
-            mask_ok: false,
-            ballots: HashMap::new(),
-            balloting: HashSet::new(),
-            def_block: p
-                .blocks
-                .iter()
-                .enumerate()
-                .flat_map(|(b, block)| {
-                    block
-                        .insts
-                        .iter()
-                        .flat_map(move |i| i.writes.iter().map(move |w| (w.1, b)))
-                        .chain(block.phis.iter().map(move |phi| (phi.value, b)))
-                })
-                .collect(),
-            cur_ir: 0,
-            sections: HashMap::new(),
-            section_out: HashSet::new(),
-            code_table: None,
-            counters: HashMap::new(),
-            abort: None,
-            tlas_root_loads: HashSet::new(),
-            ray_meta_loads: HashMap::new(),
-            ray_loops,
-            ray_entries,
-            ray_skipped,
-            dead_lds_writes: dead_lds_writes.unwrap_or_default(),
-            has_anyhit_loop,
-            ray_queries: Vec::new(),
-            ray_queries_opaque: Vec::new(),
-            ray_anyhit_blocks: HashMap::new(),
-            ray_anyhit_spec_phi: HashMap::new(),
-            cand_meta_cache: HashMap::new(),
-            ray_group_entries: Vec::new(),
-            ray_group_tlas_load: Vec::new(),
-            ray_group_tlas_slot: Vec::new(),
-            ray_loop_tlas_load: Vec::new(),
-            ray_meta_owner: HashMap::new(),
-            two_pass_post: HashMap::new(),
-            committed_status_cache: HashMap::new(),
-            committed_meta_cache: HashMap::new(),
-            cand_inputs: HashMap::new(),
-            cand_cache: HashMap::new(),
-            cand_ir_cache: HashMap::new(),
-        }
-    }
-
     /// The dword of the program's code at byte `byte` (a constant table
     /// the compiler appends to the code), as an internal constant array.
     // shortcut: an index outside the table reads its last dword (the
@@ -2064,57 +1611,432 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// Returns cached `(CommittedStatus(rq) == 1, CommittedStatus(q1) == 1)` for a two-pass
-    /// group at `cur_ir`, reusing either the owning loop's post-loop `TwoPassPost` or a
-    /// dominating block's cached status before querying `CommittedStatus` once in `self.cur`.
-    fn committed_two_pass_preds(
+    /// Lowers Pass 1's out-of-loop `Committed*` `AnyHit` sub-CFG for an un-fused `fno_spec` loop
+    /// (`ARCH-12`), isolating all per-block/per-value lowering state so Pass 2 lowers cleanly into
+    /// its own `while (Proceed())` loop with zero `spec_phi` branches.
+    fn lower_anyhit_pass1(
+        &mut self,
+        loop_idx: usize,
+        ah: &super::rayquery_lift::AnyHitInfo,
+        spec: &super::rayquery_lift::SpeculativeAnyHit,
+        ray_skipped_insts: &HashSet<Site>,
+    ) -> Result<(usize, Vec<V>), Stop> {
+        let p = self.x.p;
+        let mut body_rpo = ah.body_blocks.clone();
+        body_rpo.sort_by_key(|&ab| self.rpo[ab]);
+
+        // Collect every IR `Value` defined inside `ah.body_blocks` or injected via `ah.inputs`.
+        let mut local_vals: HashSet<Value> = HashSet::new();
+        for &(v, _) in &ah.inputs {
+            local_vals.insert(v);
+        }
+        for &ab in &body_rpo {
+            for phi in &p.blocks[ab].phis {
+                local_vals.insert(phi.value);
+            }
+            for inst in &p.blocks[ab].insts {
+                for &(_, w) in &inst.writes {
+                    local_vals.insert(w);
+                }
+            }
+        }
+        let mut local_lane_vals = local_vals.clone();
+        for &(av, _) in &ah.const_lane_atoms {
+            local_lane_vals.insert(av);
+        }
+
+        // Save per-block/per-value state touched during Pass 1 lowering.
+        let saved_cur = self.cur;
+        let saved_cur_ir = self.cur_ir;
+        let saved_mask_ok = self.mask_ok;
+        let saved_pass1 = self.ray_anyhit_pass1;
+        let saved_blocks: Vec<(usize, Option<usize>)> =
+            body_rpo.iter().map(|&ab| (ab, self.block[ab])).collect();
+        let saved_tails: Vec<(usize, Option<usize>)> = body_rpo
+            .iter()
+            .copied()
+            .chain(std::iter::once(ah.opacity_block))
+            .map(|ab| (ab, self.tail[ab]))
+            .collect();
+        let saved_exported: Vec<(usize, bool)> =
+            body_rpo.iter().map(|&ab| (ab, self.exported[ab])).collect();
+        let saved_vals: Vec<(Value, Option<Val>)> = local_vals
+            .iter()
+            .map(|&v| (v, self.vals.get(&v).copied()))
+            .collect();
+        let saved_floats: Vec<(Value, Option<V>)> = local_vals
+            .iter()
+            .map(|&v| (v, self.floats.get(&v).copied()))
+            .collect();
+        let saved_lane_bits: Vec<(Value, Option<V>)> = local_lane_vals
+            .iter()
+            .map(|&v| (v, self.lane_bits.get(&v).copied()))
+            .collect();
+        let saved_mask_phis: Vec<(Value, Option<V>)> = local_vals
+            .iter()
+            .map(|&v| (v, self.mask_phis.get(&v).copied()))
+            .collect();
+        let saved_ballots: Vec<(Value, Option<(V, V)>)> = local_vals
+            .iter()
+            .map(|&v| (v, self.ballots.get(&v).copied()))
+            .collect();
+        let existing_edges: HashSet<(usize, usize)> = self.edges.keys().copied().collect();
+        let outer_data_phis = std::mem::take(&mut self.data_phis);
+        let outer_pending_masks = std::mem::take(&mut self.pending_masks);
+        let outer_counters = std::mem::take(&mut self.counters);
+        let outer_cand_inputs = std::mem::take(&mut self.cand_inputs);
+        let outer_cand_meta = std::mem::take(&mut self.cand_meta_cache);
+        let outer_cand_ir = std::mem::take(&mut self.cand_ir_cache);
+
+        // Allocate fresh DXIL blocks for Pass 1's copy of `ah.body_blocks`.
+        for &ab in &body_rpo {
+            let fresh = self.s.m.new_block();
+            self.block[ab] = Some(fresh);
+            self.tail[ab] = None;
+            if outer_counters.contains_key(&ab) {
+                let phi = self.s.m.phi(fresh, self.s.t.i32);
+                self.counters.insert(ab, (phi, Vec::new()));
+            }
+        }
+        let p1_entry_dxil = self.block[ah.entry_block].expect("pass 1 anyhit entry");
+        self.s.m.terminate(spec.p1_bridge_blk, Term::Br(p1_entry_dxil));
+        self.tail[ah.opacity_block] = Some(spec.p1_bridge_blk);
+        for &v in &local_vals {
+            self.vals.remove(&v);
+            self.floats.remove(&v);
+            self.mask_phis.remove(&v);
+            self.ballots.remove(&v);
+        }
+        for &v in &local_lane_vals {
+            self.lane_bits.remove(&v);
+        }
+        for &(val, dxil_v) in &spec.p1_cand_outs {
+            self.vals.insert(val, Val::I32(dxil_v));
+        }
+        for &(atom_v, const_b) in &ah.const_lane_atoms {
+            let bv = self.s.m.bool(const_b);
+            self.lane_bits.insert(atom_v, bv);
+        }
+        self.ray_anyhit_pass1 = true;
+
+        let res = (|| -> Result<(usize, Vec<V>), Stop> {
+            let mut p1_tail_info: Option<(usize, V, Vec<V>)> = None;
+            for &ab in &body_rpo {
+                self.cur = self.block[ab].expect("pass 1 block");
+                self.cur_ir = ab;
+                let preds: Vec<usize> = p.blocks[ab]
+                    .preds
+                    .iter()
+                    .copied()
+                    .filter(|&q| self.block[q].is_some())
+                    .collect();
+                self.exported[ab] =
+                    !preds.is_empty() && preds.iter().all(|&q| self.exported_out(q));
+                for (i, phi) in p.blocks[ab].phis.iter().enumerate() {
+                    let val = match phi.reg {
+                        Reg::S(c) if c == EXEC || c == EXEC + 1 => Val::Missing("a lane mask"),
+                        _ if self.bad.contains_key(&phi.value) => Val::Missing(self.bad[&phi.value]),
+                        Reg::Scc => {
+                            let v = self.s.m.phi(self.cur, self.s.t.i1);
+                            self.data_phis.push((v, ab, i));
+                            Val::Bit(v)
+                        }
+                        _ => {
+                            let v = self.s.m.phi(self.cur, self.s.t.i32);
+                            self.data_phis.push((v, ab, i));
+                            Val::I32(v)
+                        }
+                    };
+                    self.vals.insert(phi.value, val);
+                }
+                if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[ab].0) {
+                    self.lds_meeting();
+                }
+                let mut i = 0;
+                while i < p.blocks[ab].insts.len() {
+                    if ray_skipped_insts.contains(&(ab, i)) {
+                        i += 1;
+                        continue;
+                    }
+                    self.inst(ab, i)?;
+                    if let Some(end) = self.sections.get(&ab).and_then(|s| s.get(&i)).map(|s| s.end)
+                    {
+                        for j in i + 1..end {
+                            self.section_inst(ab, j, i);
+                        }
+                        i = end;
+                        continue;
+                    }
+                    i += 1;
+                }
+                self.mask_ok = self.mask_data == MaskData::Console;
+                if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[ab].1) {
+                    self.lds_meeting();
+                }
+                self.tail[ab] = Some(self.cur);
+                if ab == ah.tail_block {
+                    let offset = p.blocks[ab].offset;
+                    let mut accept = match self.x.st.masks.get(&ah.accept_mask).copied() {
+                        Some(bm) => {
+                            self.boolean(bm, self.cur).map_err(|w| unsupported(offset, w))?
+                        }
+                        None => self
+                            .lane_bits
+                            .get(&ah.accept_mask)
+                            .copied()
+                            .ok_or_else(|| unsupported(offset, "any-hit accept mask"))?,
+                    };
+                    if ah.accept_invert {
+                        let t = self.s.m.bool(true);
+                        accept = self.s.m.bin(self.cur, Bin::Xor, accept, t);
+                    }
+                    let mut next_vals = Vec::with_capacity(ah.state_vars.len());
+                    for sv in &ah.state_vars {
+                        next_vals.push(self.i32_of(sv.next).map_err(|w| unsupported(offset, w))?);
+                    }
+                    p1_tail_info = Some((self.cur, accept, next_vals));
+                } else {
+                    self.exit(ab)?;
+                }
+            }
+            // Resolve Pass 1's own internal PHIs & counters before restoring outer state.
+            self.fill_phis()?;
+            let (p1_tail_blk, p1_accept, p1_next_vals) =
+                p1_tail_info.expect("pass 1 tail block reached");
+            super::rayquery_lift::finish_fno_spec_pass1(&mut self.s, spec, p1_tail_blk, p1_accept);
+            let _ = loop_idx;
+            Ok((p1_tail_blk, p1_next_vals))
+        })();
+
+        // Restore all saved state so Pass 2 lowers cleanly with zero contamination.
+        self.ray_anyhit_pass1 = saved_pass1;
+        self.cur = saved_cur;
+        self.cur_ir = saved_cur_ir;
+        self.mask_ok = saved_mask_ok;
+        for (ab, blk) in saved_blocks {
+            self.block[ab] = blk;
+        }
+        for (ab, tail) in saved_tails {
+            self.tail[ab] = tail;
+        }
+        for (ab, exp) in saved_exported {
+            self.exported[ab] = exp;
+        }
+        for (v, old) in saved_vals {
+            match old {
+                Some(val) => {
+                    self.vals.insert(v, val);
+                }
+                None => {
+                    self.vals.remove(&v);
+                }
+            }
+        }
+        for (v, old) in saved_floats {
+            match old {
+                Some(val) => {
+                    self.floats.insert(v, val);
+                }
+                None => {
+                    self.floats.remove(&v);
+                }
+            }
+        }
+        for (v, old) in saved_lane_bits {
+            match old {
+                Some(val) => {
+                    self.lane_bits.insert(v, val);
+                }
+                None => {
+                    self.lane_bits.remove(&v);
+                }
+            }
+        }
+        for (v, old) in saved_mask_phis {
+            match old {
+                Some(val) => {
+                    self.mask_phis.insert(v, val);
+                }
+                None => {
+                    self.mask_phis.remove(&v);
+                }
+            }
+        }
+        for (v, old) in saved_ballots {
+            match old {
+                Some(val) => {
+                    self.ballots.insert(v, val);
+                }
+                None => {
+                    self.ballots.remove(&v);
+                }
+            }
+        }
+        self.edges.retain(|k, _| existing_edges.contains(k));
+        self.data_phis = outer_data_phis;
+        self.pending_masks = outer_pending_masks;
+        self.counters = outer_counters;
+        self.cand_inputs = outer_cand_inputs;
+        self.cand_meta_cache = outer_cand_meta;
+        self.cand_ir_cache = outer_cand_ir;
+        res
+    }
+
+    /// Looks up a previously decoded committed triangle normal `[nx, ny, nz]` (`f32`) in `cur_ir`
+    /// or a strictly dominating IR block with no intervening trace in `rq_group`.
+    fn lookup_committed_normal(&self, rq_group: usize, cur_ir: usize) -> Option<[V; 3]> {
+        let mut dom = cur_ir;
+        loop {
+            if let Some(&n) = self.committed_normal_cache.get(&(rq_group, dom)) {
+                if self.no_group_trace_between(rq_group, dom, cur_ir) {
+                    return Some(n);
+                }
+                return None;
+            }
+            if dom >= self.idom.len() {
+                return None;
+            }
+            let parent = self.idom[dom];
+            if parent == dom || parent == usize::MAX {
+                return None;
+            }
+            dom = parent;
+        }
+    }
+
+    /// Resolves `tlas_meta_base` (`SLOT_DXR_NORMALS` instance-map base) for a metadata site.
+    fn resolve_tlas_meta_base(
+        &mut self,
+        site: Site,
+        rq_group: usize,
+        candidate: bool,
+        offset: usize,
+    ) -> Result<Option<V>, Stop> {
+        let tlas_site = if candidate {
+            self.ray_anyhit_blocks
+                .get(&site.0)
+                .and_then(|&li| self.ray_loop_tlas_load.get(li).copied())
+                .or_else(|| self.ray_group_tlas_load[rq_group])
+        } else {
+            self.ray_meta_owner
+                .get(&site)
+                .and_then(|&li| self.ray_loop_tlas_load.get(li).copied())
+                .or_else(|| self.ray_group_tlas_load[rq_group])
+        };
+        if let Some(load) = tlas_site {
+            let tlas_src = Source::Loaded { load, first: 0 };
+            self.slot_word(&tlas_src, true)
+                .map_err(|w| unsupported(offset, w))
+        } else if let Some(slot_ptr) = self.ray_group_tlas_slot[rq_group] {
+            Ok(Some(self.s.m.load(self.cur, slot_ptr)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Resolves the winning `(inst_idx, geom_idx, prim_idx)` once (Pre-Lookup Merge after
+    /// TwoPass!) and performs 1 `t251` lookup + 1 octahedral decode -> `[nx, ny, nz]` (`f32`),
+    /// caching the result in `committed_normal_cache` when unguarded (`ARCH-14`).
+    fn emit_committed_tri_normal(
         &mut self,
         site: Site,
         rq_group: usize,
         rq: V,
-        q1: V,
-    ) -> (V, V) {
-        let cur_ir = site.0;
-        if let Some(&owner) = self.ray_meta_owner.get(&site)
-            && let Some((exit_blk, tp)) = self.two_pass_post.get(&owner)
-            && self.dominates(*exit_blk, cur_ir)
-            && self.no_group_trace_between(rq_group, *exit_blk, cur_ir)
+        guard: Option<V>,
+        offset: usize,
+    ) -> Result<[V; 3], Stop> {
+        let b = site.0;
+        if let Some(cached) = self.lookup_committed_normal(rq_group, b) {
+            return Ok(cached);
+        }
+        let tlas_meta_base = self
+            .resolve_tlas_meta_base(site, rq_group, false, offset)?
+            .unwrap_or_else(|| self.s.m.i32(0));
+        let i32t = self.s.t.i32;
+
+        // Pre-Lookup Merge: select winning `(inst, geom, prim)` BEFORE querying `t251`!
+        let early_ssa = self.ray_meta_owner.get(&site).and_then(|&owner| {
+            let (exit_blk, tp) = self.two_pass_post.get(&owner)?;
+            if self.dominates(*exit_blk, b) && self.no_group_trace_between(rq_group, *exit_blk, b)
+            {
+                Some((
+                    tp.q2_hit,
+                    *tp.q1_fields.get(&super::rayquery_lift::EarlyQ1Field::InstanceIndex)?,
+                    *tp.q1_fields.get(&super::rayquery_lift::EarlyQ1Field::GeometryIndex)?,
+                    *tp.q1_fields.get(&super::rayquery_lift::EarlyQ1Field::PrimitiveIndex)?,
+                ))
+            } else {
+                None
+            }
+        });
+        let (inst_idx, geom_idx, prim_idx) = if let Some((q2_hit, i1, g1, p1)) = early_ssa {
+            let orig = self.cur;
+            let b_q2 = self.s.m.new_block();
+            let b_join = self.s.m.new_block();
+            self.s.m.terminate(orig, Term::CondBr(q2_hit, b_q2, b_join));
+            let i2 = self.s.ray_query_state_i32(b_q2, super::shader::rq_op::COMMITTED_INSTANCE_INDEX, rq);
+            let g2 = self.s.ray_query_state_i32(b_q2, super::shader::rq_op::COMMITTED_GEOMETRY_INDEX, rq);
+            let p2 = self.s.ray_query_state_i32(b_q2, super::shader::rq_op::COMMITTED_PRIMITIVE_INDEX, rq);
+            self.s.m.terminate(b_q2, Term::Br(b_join));
+            let inst = self.s.m.phi(b_join, i32t);
+            self.s.m.set_phi(inst, vec![(i2, b_q2), (i1, orig)]);
+            let geom = self.s.m.phi(b_join, i32t);
+            self.s.m.set_phi(geom, vec![(g2, b_q2), (g1, orig)]);
+            let prim = self.s.m.phi(b_join, i32t);
+            self.s.m.set_phi(prim, vec![(p2, b_q2), (p1, orig)]);
+            self.cur = b_join;
+            (inst, geom, prim)
+        } else if let Some((q2_slot, ref fslots)) = self.ray_group_early_slots[rq_group]
+            && let (Some(&is), Some(&gs), Some(&ps)) = (
+                fslots.get(&super::rayquery_lift::EarlyQ1Field::InstanceIndex),
+                fslots.get(&super::rayquery_lift::EarlyQ1Field::GeometryIndex),
+                fslots.get(&super::rayquery_lift::EarlyQ1Field::PrimitiveIndex),
+            )
         {
-            return (tp.q2_hit, tp.q1_hit);
-        }
-        let mut dom = cur_ir;
-        loop {
-            if let Some(&preds) = self.committed_status_cache.get(&(rq_group, dom)) {
-                if self.no_group_trace_between(rq_group, dom, cur_ir) {
-                    return preds;
-                }
-                break;
-            }
-            if dom >= self.idom.len() {
-                break;
-            }
-            let parent = self.idom[dom];
-            if parent == dom || parent == usize::MAX {
-                break;
-            }
-            dom = parent;
-        }
-        let one = self.s.m.i32(1);
-        let s2 = self.s.ray_query_state_i32(
+            let orig = self.cur;
+            let zero = self.s.m.i32(0);
+            let q2_i = self.s.m.load(orig, q2_slot);
+            let q2_hit = self.s.m.cmp(orig, pred::NE, q2_i, zero);
+            let b_q2 = self.s.m.new_block();
+            let b_q1 = self.s.m.new_block();
+            let b_join = self.s.m.new_block();
+            self.s.m.terminate(orig, Term::CondBr(q2_hit, b_q2, b_q1));
+            let i2 = self.s.ray_query_state_i32(b_q2, super::shader::rq_op::COMMITTED_INSTANCE_INDEX, rq);
+            let g2 = self.s.ray_query_state_i32(b_q2, super::shader::rq_op::COMMITTED_GEOMETRY_INDEX, rq);
+            let p2 = self.s.ray_query_state_i32(b_q2, super::shader::rq_op::COMMITTED_PRIMITIVE_INDEX, rq);
+            self.s.m.terminate(b_q2, Term::Br(b_join));
+            let i1 = self.s.m.load(b_q1, is);
+            let g1 = self.s.m.load(b_q1, gs);
+            let p1 = self.s.m.load(b_q1, ps);
+            self.s.m.terminate(b_q1, Term::Br(b_join));
+            let inst = self.s.m.phi(b_join, i32t);
+            self.s.m.set_phi(inst, vec![(i2, b_q2), (i1, b_q1)]);
+            let geom = self.s.m.phi(b_join, i32t);
+            self.s.m.set_phi(geom, vec![(g2, b_q2), (g1, b_q1)]);
+            let prim = self.s.m.phi(b_join, i32t);
+            self.s.m.set_phi(prim, vec![(p2, b_q2), (p1, b_q1)]);
+            self.cur = b_join;
+            (inst, geom, prim)
+        } else {
+            let inst = self.s.ray_query_state_i32(self.cur, super::shader::rq_op::COMMITTED_INSTANCE_INDEX, rq);
+            let geom = self.s.ray_query_state_i32(self.cur, super::shader::rq_op::COMMITTED_GEOMETRY_INDEX, rq);
+            let prim = self.s.ray_query_state_i32(self.cur, super::shader::rq_op::COMMITTED_PRIMITIVE_INDEX, rq);
+            (inst, geom, prim)
+        };
+
+        let (next_blk, n) = super::rayquery_lift::emit_tri_fetch_normal(
+            &mut self.s,
             self.cur,
-            super::shader::rq_op::COMMITTED_STATUS,
-            rq,
+            tlas_meta_base,
+            inst_idx,
+            geom_idx,
+            prim_idx,
         );
-        let use_q2 = self.s.m.cmp(self.cur, pred::EQ, s2, one);
-        let s1 = self.s.ray_query_state_i32(
-            self.cur,
-            super::shader::rq_op::COMMITTED_STATUS,
-            q1,
-        );
-        let use_q1 = self.s.m.cmp(self.cur, pred::EQ, s1, one);
-        self.committed_status_cache
-            .insert((rq_group, cur_ir), (use_q2, use_q1));
-        (use_q2, use_q1)
+        self.cur = next_blk;
+        if guard.is_none() {
+            self.committed_normal_cache.insert((rq_group, b), n);
+        }
+        Ok(n)
     }
 
     fn materialize_cand_input(
@@ -5662,6 +5584,45 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        // ARCH-14: Direct-normal substitution output sites replace the final `normalize(cross(...))`
+        // component writes directly with the pre-fetched `±N` without emitting extra `Rsqrt`s.
+        if let Some(&(fetch_site, out_val, comp)) = self.direct_normal_out.get(&(b, i))
+            && let Some(&n_bits) = self.direct_normal_vals.get(&fetch_site)
+        {
+            self.vals.insert(out_val, Val::I32(n_bits[comp]));
+            return Ok(());
+        }
+        if let Some(&(rq_group, negate)) = self.direct_normal_fetch.get(&(b, i)) {
+            let guard = self.guard(b, i).map_err(|w| unsupported(offset, w))?;
+            let rq = self.ray_queries[rq_group];
+            let [mut nx, mut ny, mut nz] =
+                self.emit_committed_tri_normal((b, i), rq_group, rq, guard, offset)?;
+            if negate {
+                let f_zero = self.s.m.f32(0.0f32.to_bits());
+                nx = self.s.m.bin(self.cur, Bin::Sub, f_zero, nx);
+                ny = self.s.m.bin(self.cur, Bin::Sub, f_zero, ny);
+                nz = self.s.m.bin(self.cur, Bin::Sub, f_zero, nz);
+            }
+            let i32t = self.s.t.i32;
+            let n_bits = [
+                self.s.m.cast(self.cur, Cast::Bitcast, nx, i32t),
+                self.s.m.cast(self.cur, Cast::Bitcast, ny, i32t),
+                self.s.m.cast(self.cur, Cast::Bitcast, nz, i32t),
+            ];
+            self.direct_normal_vals.insert((b, i), n_bits);
+            let zero = self.s.m.i32(0);
+            for &(_, v) in &inst.writes {
+                self.vals.insert(v, Val::I32(zero));
+            }
+            return Ok(());
+        }
+        if self.direct_normal_dead.contains(&(b, i)) {
+            let zero = self.s.m.i32(0);
+            for &(_, v) in &inst.writes {
+                self.vals.insert(v, Val::I32(zero));
+            }
+            return Ok(());
+        }
         if let Some(&meta) = self.ray_meta_loads.get(&(b, i)) {
             let guard = self.guard(b, i).map_err(|w| unsupported(offset, w))?;
             let rq = self.ray_queries[meta.loop_idx];
@@ -5671,45 +5632,48 @@ impl<'a> Lower<'a> {
                 super::rayquery_lift::RayMetaKind::BlasBaseZero
                     | super::rayquery_lift::RayMetaKind::TriFetchZero3
             );
-            let tlas_meta_base = if matches!(
+            let is_tri_basis = matches!(
                 meta.kind,
                 super::rayquery_lift::RayMetaKind::TriFetchBasisT
                     | super::rayquery_lift::RayMetaKind::TriFetchBasisB
-            ) {
-                let tlas_site = if meta.candidate {
-                    self.ray_anyhit_blocks
-                        .get(&b)
-                        .and_then(|&li| self.ray_loop_tlas_load.get(li).copied())
-                        .or_else(|| self.ray_group_tlas_load[meta.loop_idx])
-                } else {
-                    self.ray_meta_owner
-                        .get(&(b, i))
-                        .and_then(|&li| self.ray_loop_tlas_load.get(li).copied())
-                        .or_else(|| self.ray_group_tlas_load[meta.loop_idx])
-                };
-                if let Some(load) = tlas_site {
-                    let tlas_src = Source::Loaded { load, first: 0 };
-                    self.slot_word(&tlas_src, true)
-                        .map_err(|w| unsupported(offset, w))?
-                } else if let Some(slot_ptr) = self.ray_group_tlas_slot[meta.loop_idx] {
-                    Some(self.s.m.load(self.cur, slot_ptr))
-                } else {
-                    None
-                }
+            );
+            let tlas_meta_base = if is_tri_basis && meta.candidate {
+                self.resolve_tlas_meta_base((b, i), meta.loop_idx, true, offset)?
             } else {
                 None
             };
             let vals = if !meta.candidate && !is_zero_meta {
                 if let Some(cached) = self.lookup_committed_meta(meta.loop_idx, b, meta.kind, n) {
                     cached
+                } else if is_tri_basis {
+                    // ARCH-14: Pre-Lookup Merge + Shared Normal Cache even for paired `(T, B)`
+                    // fallback: fetch & decode `N` once, then derive `T` or `B`.
+                    let norm = self.emit_committed_tri_normal(
+                        (b, i),
+                        meta.loop_idx,
+                        rq,
+                        guard,
+                        offset,
+                    )?;
+                    let computed = super::rayquery_lift::emit_basis_from_normal(
+                        &mut self.s,
+                        self.cur,
+                        norm,
+                        matches!(meta.kind, super::rayquery_lift::RayMetaKind::TriFetchBasisB),
+                        n,
+                    );
+                    if guard.is_none() {
+                        self.committed_meta_cache
+                            .insert((meta.loop_idx, b, meta.kind, n), computed.clone());
+                    }
+                    computed
                 } else {
                     let early = self.ray_meta_owner.get(&(b, i)).and_then(|&owner| {
                         let (exit_blk, tp) = self.two_pass_post.get(&owner)?;
-                        let fields = tp.q1_fields.as_ref()?;
                         if self.dominates(*exit_blk, b)
                             && self.no_group_trace_between(meta.loop_idx, *exit_blk, b)
                         {
-                            Some((tp.q2_hit, fields.clone()))
+                            Some((tp.q2_hit, tp.q1_fields.clone()))
                         } else {
                             None
                         }
@@ -5733,7 +5697,7 @@ impl<'a> Lower<'a> {
                             .m
                             .terminate(check_blk, Term::CondBr(q2_hit, b_q2, b_q1));
 
-                        let v2 = super::rayquery_lift::emit_ray_meta_load(
+                        let (b_q2_end, v2) = super::rayquery_lift::emit_ray_meta_load(
                             &mut self.s,
                             b_q2,
                             rq,
@@ -5742,9 +5706,9 @@ impl<'a> Lower<'a> {
                             n,
                             tlas_meta_base,
                         );
-                        self.s.m.terminate(b_q2, Term::Br(b_join));
+                        self.s.m.terminate(b_q2_end, Term::Br(b_join));
 
-                        let v1 = super::rayquery_lift::resolve_early_q1_meta(
+                        let (b_q1_end, v1) = super::rayquery_lift::resolve_early_q1_meta(
                             &mut self.s,
                             b_q1,
                             &fields,
@@ -5753,13 +5717,13 @@ impl<'a> Lower<'a> {
                             tlas_meta_base,
                         )
                         .expect("early q1 field pre-extracted");
-                        self.s.m.terminate(b_q1, Term::Br(b_join));
+                        self.s.m.terminate(b_q1_end, Term::Br(b_join));
 
                         let zero = self.s.m.i32(0);
                         let mut merged = Vec::with_capacity(n);
                         for k in 0..n {
                             let phi = self.s.m.phi(b_join, i32t);
-                            let mut inc = vec![(v2[k], b_q2), (v1[k], b_q1)];
+                            let mut inc = vec![(v2[k], b_q2_end), (v1[k], b_q1_end)];
                             if let Some(ze) = zero_edge {
                                 inc.push((zero, ze));
                             }
@@ -5768,14 +5732,14 @@ impl<'a> Lower<'a> {
                         }
                         self.cur = b_join;
                         merged
-                    } else if let Some(q1) = self.ray_queries_opaque[meta.loop_idx] {
-                        // Reuse or emit `CommittedStatus` predicates once per block/dominator.
-                        let (use_q2, use_q1) =
-                            self.committed_two_pass_preds((b, i), meta.loop_idx, rq, q1);
+                    } else if let Some((q2_slot, ref fslots)) =
+                        self.ray_group_early_slots[meta.loop_idx]
+                    {
+                        let fslots_cloned = fslots.clone();
                         let i32t = self.s.t.i32;
                         let orig = self.cur;
+                        let zero = self.s.m.i32(0);
                         let b_q2 = self.s.m.new_block();
-                        let b_q1_check = self.s.m.new_block();
                         let b_q1 = self.s.m.new_block();
                         let b_join = self.s.m.new_block();
                         let mut zero_edge: Option<usize> = None;
@@ -5787,11 +5751,13 @@ impl<'a> Lower<'a> {
                         } else {
                             orig
                         };
+                        let q2_i = self.s.m.load(check_blk, q2_slot);
+                        let q2_hit = self.s.m.cmp(check_blk, pred::NE, q2_i, zero);
                         self.s
                             .m
-                            .terminate(check_blk, Term::CondBr(use_q2, b_q2, b_q1_check));
+                            .terminate(check_blk, Term::CondBr(q2_hit, b_q2, b_q1));
 
-                        let v2 = super::rayquery_lift::emit_ray_meta_load(
+                        let (b_q2_end, v2) = super::rayquery_lift::emit_ray_meta_load(
                             &mut self.s,
                             b_q2,
                             rq,
@@ -5800,29 +5766,28 @@ impl<'a> Lower<'a> {
                             n,
                             tlas_meta_base,
                         );
-                        self.s.m.terminate(b_q2, Term::Br(b_join));
+                        self.s.m.terminate(b_q2_end, Term::Br(b_join));
 
-                        self.s
-                            .m
-                            .terminate(b_q1_check, Term::CondBr(use_q1, b_q1, b_join));
-
-                        let v1 = super::rayquery_lift::emit_ray_meta_load(
+                        let mut loaded_fields = HashMap::new();
+                        for (f, ptr) in fslots_cloned {
+                            let val = self.s.m.load(b_q1, ptr);
+                            loaded_fields.insert(f, val);
+                        }
+                        let (b_q1_end, v1) = super::rayquery_lift::resolve_early_q1_meta(
                             &mut self.s,
                             b_q1,
-                            q1,
-                            false,
+                            &loaded_fields,
                             meta.kind,
                             n,
                             tlas_meta_base,
-                        );
-                        self.s.m.terminate(b_q1, Term::Br(b_join));
+                        )
+                        .expect("shared early q1 field pre-extracted");
+                        self.s.m.terminate(b_q1_end, Term::Br(b_join));
 
-                        let zero = self.s.m.i32(0);
                         let mut merged = Vec::with_capacity(n);
                         for k in 0..n {
                             let phi = self.s.m.phi(b_join, i32t);
-                            let mut inc =
-                                vec![(v2[k], b_q2), (v1[k], b_q1), (zero, b_q1_check)];
+                            let mut inc = vec![(v2[k], b_q2_end), (v1[k], b_q1_end)];
                             if let Some(ze) = zero_edge {
                                 inc.push((zero, ze));
                             }
@@ -5832,7 +5797,7 @@ impl<'a> Lower<'a> {
                         self.cur = b_join;
                         merged
                     } else {
-                        super::rayquery_lift::emit_ray_meta_load(
+                        let (next_blk, v) = super::rayquery_lift::emit_ray_meta_load(
                             &mut self.s,
                             self.cur,
                             rq,
@@ -5840,7 +5805,9 @@ impl<'a> Lower<'a> {
                             meta.kind,
                             n,
                             tlas_meta_base,
-                        )
+                        );
+                        self.cur = next_blk;
+                        v
                     };
                     if guard.is_none() {
                         self.committed_meta_cache
@@ -5855,73 +5822,18 @@ impl<'a> Lower<'a> {
                 {
                     cached
                 } else {
-                    let computed = if let Some(loop_idx) = ah_loop
-                        && let Some(&spec_phi) = self.ray_anyhit_spec_phi.get(&loop_idx)
-                    {
-                        let i32t = self.s.t.i32;
-                        let orig = self.cur;
-                        let b_comm = self.s.m.new_block();
-                        let b_cand = self.s.m.new_block();
-                        let b_join = self.s.m.new_block();
-                        let mut zero_edge: Option<usize> = None;
-                        let check_blk = if let Some(g) = guard {
-                            let b_check = self.s.m.new_block();
-                            self.s.m.terminate(orig, Term::CondBr(g, b_check, b_join));
-                            zero_edge = Some(orig);
-                            b_check
-                        } else {
-                            orig
-                        };
-                        self.s
-                            .m
-                            .terminate(check_blk, Term::CondBr(spec_phi, b_comm, b_cand));
-
-                        let v_comm = super::rayquery_lift::emit_ray_meta_load(
-                            &mut self.s,
-                            b_comm,
-                            rq,
-                            false,
-                            meta.kind,
-                            n,
-                            tlas_meta_base,
-                        );
-                        self.s.m.terminate(b_comm, Term::Br(b_join));
-
-                        let v_cand = super::rayquery_lift::emit_ray_meta_load(
-                            &mut self.s,
-                            b_cand,
-                            rq,
-                            true,
-                            meta.kind,
-                            n,
-                            tlas_meta_base,
-                        );
-                        self.s.m.terminate(b_cand, Term::Br(b_join));
-
-                        let zero = self.s.m.i32(0);
-                        let mut merged = Vec::with_capacity(n);
-                        for k in 0..n {
-                            let phi = self.s.m.phi(b_join, i32t);
-                            let mut inc = vec![(v_comm[k], b_comm), (v_cand[k], b_cand)];
-                            if let Some(ze) = zero_edge {
-                                inc.push((zero, ze));
-                            }
-                            self.s.m.set_phi(phi, inc);
-                            merged.push(phi);
-                        }
-                        self.cur = b_join;
-                        merged
-                    } else {
-                        super::rayquery_lift::emit_ray_meta_load(
-                            &mut self.s,
-                            self.cur,
-                            rq,
-                            true,
-                            meta.kind,
-                            n,
-                            tlas_meta_base,
-                        )
-                    };
+                    // ARCH-12: Zero `spec_phi` diamond! Pass 1 emits `Committed*` directly
+                    // (`candidate = false`); Pass 2 emits `Candidate*` directly (`candidate = true`).
+                    let (next_blk, computed) = super::rayquery_lift::emit_ray_meta_load(
+                        &mut self.s,
+                        self.cur,
+                        rq,
+                        !self.ray_anyhit_pass1,
+                        meta.kind,
+                        n,
+                        tlas_meta_base,
+                    );
+                    self.cur = next_blk;
                     if guard.is_none()
                         && let Some(loop_idx) = ah_loop
                     {
@@ -5931,15 +5843,17 @@ impl<'a> Lower<'a> {
                     computed
                 }
             } else {
-                super::rayquery_lift::emit_ray_meta_load(
+                let (next_blk, v) = super::rayquery_lift::emit_ray_meta_load(
                     &mut self.s,
                     self.cur,
                     rq,
-                    meta.candidate,
+                    meta.candidate && !self.ray_anyhit_pass1,
                     meta.kind,
                     n,
                     tlas_meta_base,
-                )
+                );
+                self.cur = next_blk;
+                v
             };
             for (&(reg, _), x) in inst.writes.iter().zip(vals) {
                 self.write(inst, reg, x, guard);
@@ -8373,6 +8287,43 @@ impl<'a> Lower<'a> {
                 Ok(self.s.heap_handle_at(self.cur, index, sampler, true, props, bounded))
             }
         }
+    }
+
+    /// Resolves the HostHeap twin-slot cull-enabled Mirror TLAS SRV handle for `load` (`ARCH-13`)
+    /// using the exact `raw_twin` formula: `twin_idx = UMin(tlas_index, raw_views - 1) | raw_views`,
+    /// then `createHandleFromHeap(twin_idx, false, per_lane)` + `annotateHandle(RTAS (16, 0))`.
+    fn mirror_tlas_handle(&mut self, load: Site) -> Result<V, Why> {
+        let per_lane = self.x.res.waterfall.loads.contains(&load);
+        let target_blk = self.hoist_loaded_block(load);
+        if let Some(&h) = self.mirror_tlas_handles.get(&(target_blk, load)) {
+            return Ok(h);
+        }
+        let saved_cur = std::mem::replace(&mut self.cur, target_blk);
+        let next_ir = if target_blk == saved_cur {
+            self.cur_ir
+        } else {
+            load.0
+        };
+        let saved_ir = std::mem::replace(&mut self.cur_ir, next_ir);
+        let res = (|| -> Result<V, Why> {
+            let index = self.heap_index(load, 0, false)?;
+            let first = super::shader::raw_views();
+            debug_assert_ne!(first, 0, "mirror_tlas_handle requires raw_views() != 0");
+            let c = self.cur;
+            let (last_v, first_v) = (self.s.m.i32(first - 1), self.s.m.i32(first));
+            let i32t = self.s.t.i32;
+            let clamped = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last_v]);
+            self.s.m.tag(clamped, Tag::Clamp);
+            let twin_idx = self.s.m.bin(c, Bin::Or, clamped, first_v);
+            Ok(self
+                .s
+                .heap_handle_at(target_blk, twin_idx, false, per_lane, (16, 0), true))
+        })();
+        self.cur = saved_cur;
+        self.cur_ir = saved_ir;
+        let h = res?;
+        self.mirror_tlas_handles.insert((target_blk, load), h);
+        Ok(h)
     }
 
     /// The heap index to read descriptor `src` at, `index` being the title's:

@@ -20,12 +20,18 @@ impl<'a> Lower<'a> {
             .collect();
         self.ray_meta_loads.clear();
         self.ray_anyhit_blocks.clear();
-        self.ray_anyhit_spec_phi.clear();
+        self.ray_anyhit_pass1 = false;
+        self.ray_fno_spec_p1.clear();
         self.cand_meta_cache.clear();
         self.ray_meta_owner.clear();
         self.two_pass_post.clear();
-        self.committed_status_cache.clear();
         self.committed_meta_cache.clear();
+        self.committed_normal_cache.clear();
+        self.direct_normal_fetch.clear();
+        self.direct_normal_dead.clear();
+        self.direct_normal_out.clear();
+        self.direct_normal_vals.clear();
+        self.mirror_tlas_handles.clear();
         self.cand_ir_cache.clear();
         let mut meta_site_owners: HashMap<Site, Vec<usize>> = HashMap::new();
         let mut ray_skipped_insts: HashSet<Site> = self.dead_lds_writes.clone();
@@ -41,6 +47,19 @@ impl<'a> Lower<'a> {
                         kind,
                     },
                 );
+            }
+            for sub in &rl.direct_normals {
+                if !self.direct_normal_fetch.contains_key(&sub.fetch_site) {
+                    self.direct_normal_fetch
+                        .insert(sub.fetch_site, (rl.rq_group, sub.negate));
+                    for &ds in &sub.dead_fetch_sites {
+                        self.direct_normal_dead.insert(ds);
+                    }
+                    for k in 0..3 {
+                        self.direct_normal_out
+                            .insert(sub.out_sites[k], (sub.fetch_site, sub.out_vals[k], k));
+                    }
+                }
             }
             if let crate::emit::rayquery_lift::RayLoopKind::AnyHit(ah) = &rl.kind {
                 for &ab in &ah.body_blocks {
@@ -135,13 +154,12 @@ impl<'a> Lower<'a> {
         } else if self.x.native.stage == HwStage::Cs && crate::spill::is_spilled(self.x.native) {
             self.dispatch_threads_prologue(&order);
         }
-        // Pre-allocate one `RayQuery` handle per `rq_group` in the function entry block so every
-        // handle strictly dominates both in-loop any-hit blocks and shared post-loop metadata queries.
-        // Eligible closest-hit `AnyHit` groups extract Pass 1 fields before Pass 2 starts whenever
-        // all post-loop metadata is dominated and small (<= `EARLY_Q1_MAX_DWORDS`), reusing the
-        // single `RayQuery` handle; otherwise they allocate a Pass 1 `CULL_NON_OPAQUE` handle.
+        // Pre-allocate EXACTLY ONE `RayQuery` handle per `rq_group` in the function entry block
+        // (`ARCH-14`: `TwoPassQ1::Live` removed; all two-pass / mask-split loops extract Pass 1
+        // fields early and reuse the single handle, using per-group `alloca i32` slots only when
+        // multiple loops share a non-dominated post-loop `committed_meta_loads` block).
         self.ray_queries.clear();
-        self.ray_queries_opaque.clear();
+        self.ray_group_early_slots.clear();
         let entry_dxil_blk = self.block[order[0]].expect("entry block");
         let num_groups = ray_loops
             .iter()
@@ -191,78 +209,75 @@ impl<'a> Lower<'a> {
             })
             .collect();
         let mut group_flags: Vec<Option<u32>> = vec![None; num_groups];
-        let mut group_two_pass: Vec<bool> = vec![crate::emit::native_rt_two_pass(); num_groups];
+        let two_pass_enabled = crate::emit::native_rt_two_pass();
         let fbt_split_mask = crate::emit::native_rt_fbt_split_mask();
-        let mut group_fbt_split: Vec<bool> = vec![fbt_split_mask != 0; num_groups];
-        for rl in &ray_loops {
+        let mut loop_two_pass: Vec<bool> = vec![false; ray_loops.len()];
+        let mut loop_fbt_mirror: Vec<bool> = vec![false; ray_loops.len()];
+        let mut loop_fbt_split: Vec<bool> = vec![false; ray_loops.len()];
+        for (idx, rl) in ray_loops.iter().enumerate() {
             let f = crate::emit::rayquery_lift::effective_const_ray_flags(rl).unwrap_or(0);
             group_flags[rl.rq_group] = Some(match group_flags[rl.rq_group] {
                 Some(prev) => prev & f,
                 None => f,
             });
-            group_two_pass[rl.rq_group] &= crate::emit::rayquery_lift::is_two_pass_eligible(rl);
-            group_fbt_split[rl.rq_group] &=
-                crate::emit::rayquery_lift::is_front_back_mask_split_eligible(rl);
+            loop_two_pass[idx] =
+                two_pass_enabled && crate::emit::rayquery_lift::is_two_pass_eligible(rl);
+            loop_fbt_mirror[idx] = crate::emit::rayquery_lift::is_front_back_mirror_tlas_eligible(rl);
+            loop_fbt_split[idx] =
+                !loop_fbt_mirror[idx] && crate::emit::rayquery_lift::is_front_back_mask_split_eligible(rl);
         }
         let mut loop_early_fields: Vec<Option<Vec<crate::emit::rayquery_lift::EarlyQ1Field>>> =
             vec![None; ray_loops.len()];
-        let mut group_all_early: Vec<bool> = (0..num_groups)
-            .map(|g| group_two_pass[g] || group_fbt_split[g])
-            .collect();
+        let mut group_shared_early_fields: Vec<Vec<crate::emit::rayquery_lift::EarlyQ1Field>> =
+            vec![Vec::new(); num_groups];
+        let mut group_needs_early_slots: Vec<bool> = vec![false; num_groups];
         for (idx, rl) in ray_loops.iter().enumerate() {
-            if !group_two_pass[rl.rq_group] && !group_fbt_split[rl.rq_group] {
+            if !loop_two_pass[idx] && !loop_fbt_split[idx] {
                 continue;
             }
+            let meta_dwords: Vec<_> = rl
+                .committed_meta_loads
+                .iter()
+                .map(|&(site, kind)| (kind, p.blocks[site.0].insts[site.1].writes.len()))
+                .collect();
+            let fields = crate::emit::rayquery_lift::collect_early_q1_fields(rl, &meta_dwords);
             let meta_dominated = self.dominates(rl.entry_block, rl.exit_block)
                 && rl.committed_meta_loads.iter().all(|&(site, _)| {
                     self.ray_meta_owner.get(&site) == Some(&idx)
                         && self.dominates(rl.exit_block, site.0)
                         && self.no_group_trace_between(rl.rq_group, rl.exit_block, site.0)
                 });
-            if meta_dominated {
-                let meta_dwords: Vec<_> = rl
-                    .committed_meta_loads
-                    .iter()
-                    .map(|&(site, kind)| (kind, p.blocks[site.0].insts[site.1].writes.len()))
-                    .collect();
-                let fields = crate::emit::rayquery_lift::collect_early_q1_fields(rl, &meta_dwords);
-                if fields.len() <= crate::emit::rayquery_lift::EARLY_Q1_MAX_DWORDS {
-                    loop_early_fields[idx] = Some(fields);
-                    continue;
+            if !meta_dominated && !rl.committed_meta_loads.is_empty() {
+                group_needs_early_slots[rl.rq_group] = true;
+                for &f in &fields {
+                    if !group_shared_early_fields[rl.rq_group].contains(&f) {
+                        group_shared_early_fields[rl.rq_group].push(f);
+                    }
                 }
             }
-            group_all_early[rl.rq_group] = false;
+            loop_early_fields[idx] = Some(fields);
+        }
+        for g in 0..num_groups {
+            if group_needs_early_slots[g] {
+                let q2_slot = self.s.m.alloca(entry_dxil_blk, i32t);
+                self.s.m.store(entry_dxil_blk, q2_slot, zero);
+                let mut fslots = HashMap::with_capacity(group_shared_early_fields[g].len());
+                for &f in &group_shared_early_fields[g] {
+                    let ptr = self.s.m.alloca(entry_dxil_blk, i32t);
+                    self.s.m.store(entry_dxil_blk, ptr, zero);
+                    fslots.insert(f, ptr);
+                }
+                self.ray_group_early_slots.push(Some((q2_slot, fslots)));
+            } else {
+                self.ray_group_early_slots.push(None);
+            }
         }
         let mut group_q2_flags: Vec<u32> = Vec::with_capacity(num_groups);
-        let mut group_q1_flags: Vec<u32> = Vec::with_capacity(num_groups);
         for g in 0..num_groups {
             let base_fl = group_flags[g].unwrap_or(0);
-            if group_flags[g].is_some() && group_two_pass[g] && !group_all_early[g] {
-                let q1_fl = base_fl | crate::emit::rayquery_lift::ray_flag::CULL_NON_OPAQUE;
-                let q2_fl = base_fl | crate::emit::rayquery_lift::ray_flag::CULL_OPAQUE;
-                self.ray_queries
-                    .push(self.s.allocate_ray_query(entry_dxil_blk, q2_fl));
-                self.ray_queries_opaque
-                    .push(Some(self.s.allocate_ray_query(entry_dxil_blk, q1_fl)));
-                group_q2_flags.push(q2_fl);
-                group_q1_flags.push(q1_fl);
-            } else if group_flags[g].is_some() && group_fbt_split[g] && !group_all_early[g] {
-                let q1_fl = (base_fl & !crate::emit::rayquery_lift::ray_flag::FORCE_NON_OPAQUE)
-                    | crate::emit::rayquery_lift::ray_flag::FORCE_OPAQUE;
-                let q2_fl = base_fl | crate::emit::rayquery_lift::ray_flag::FORCE_NON_OPAQUE;
-                self.ray_queries
-                    .push(self.s.allocate_ray_query(entry_dxil_blk, q2_fl));
-                self.ray_queries_opaque
-                    .push(Some(self.s.allocate_ray_query(entry_dxil_blk, q1_fl)));
-                group_q2_flags.push(q2_fl);
-                group_q1_flags.push(q1_fl);
-            } else {
-                self.ray_queries
-                    .push(self.s.allocate_ray_query(entry_dxil_blk, base_fl));
-                self.ray_queries_opaque.push(None);
-                group_q2_flags.push(base_fl);
-                group_q1_flags.push(0);
-            }
+            self.ray_queries
+                .push(self.s.allocate_ray_query(entry_dxil_blk, base_fl));
+            group_q2_flags.push(base_fl);
         }
         let mut pending_anyhits: HashMap<usize, crate::emit::rayquery_lift::PendingAnyHit> =
             HashMap::new();
@@ -289,9 +304,15 @@ impl<'a> Lower<'a> {
                     load: rl.tlas_load,
                     first: 0,
                 };
-                let tlas = self
-                    .handle(rl.tlas_load, &tlas_src, false, (16, 0))
-                    .map_err(|w| unsupported(offset, w))?;
+                // ARCH-13: Mirror-TLAS `FrontBackTrack` indexes the HostHeap twin slot
+                // `UMin(tlas_index, raw_views - 1) | raw_views` (`createHandleFromHeap` + `RTAS`).
+                let tlas = if loop_fbt_mirror[idx] {
+                    self.mirror_tlas_handle(rl.tlas_load)
+                        .map_err(|w| unsupported(offset, w))?
+                } else {
+                    self.handle(rl.tlas_load, &tlas_src, false, (16, 0))
+                        .map_err(|w| unsupported(offset, w))?
+                };
                 let active_ray = if let Some(mask_val) = rl.active_ray_mask {
                     match self.x.st.masks.get(&mask_val).copied() {
                         Some(bm) if bm != Bool::TRUE => {
@@ -383,7 +404,6 @@ impl<'a> Lower<'a> {
                 }
                 let inputs = crate::emit::rayquery_lift::ResolvedRayInputs {
                     rq: self.ray_queries[rl.rq_group],
-                    rq_opaque: self.ray_queries_opaque[rl.rq_group],
                     two_pass_early_fields: loop_early_fields[idx].clone(),
                     tlas,
                     active_ray,
@@ -394,12 +414,12 @@ impl<'a> Lower<'a> {
                     instance_mask,
                     ray_flags,
                     group_const_flags: group_q2_flags[rl.rq_group],
-                    group_opaque_const_flags: group_q1_flags[rl.rq_group],
-                    fbt_split_mask: if group_fbt_split[rl.rq_group] {
+                    fbt_split_mask: if loop_fbt_split[idx] {
                         fbt_split_mask
                     } else {
                         0
                     },
+                    fbt_mirror_tlas: loop_fbt_mirror[idx],
                     init_min_front_t,
                     anyhit_inits,
                     anyhit_entry_dxil,
@@ -417,6 +437,42 @@ impl<'a> Lower<'a> {
                     self.vals.insert(val, Val::I32(dxil_v));
                 }
                 self.tail[rl.exit_pred] = Some(emitted.tail);
+                if let Some((q2_slot, ref fslots)) = self.ray_group_early_slots[rl.rq_group] {
+                    let store_blk = emitted.tail;
+                    let one = self.s.m.i32(1);
+                    let zero = self.s.m.i32(0);
+                    if let Some(ref tp) = emitted.two_pass_post {
+                        let q2_i = self.s.m.select(store_blk, tp.q2_hit, one, zero);
+                        let q2_store = if let Some(act) = active_ray {
+                            let prev = self.s.m.load(store_blk, q2_slot);
+                            self.s.m.select(store_blk, act, q2_i, prev)
+                        } else {
+                            q2_i
+                        };
+                        self.s.m.store(store_blk, q2_slot, q2_store);
+                        for (&field, &ptr) in fslots {
+                            if let Some(&v) = tp.q1_fields.get(&field) {
+                                let v_store = if let Some(act) = active_ray {
+                                    let prev = self.s.m.load(store_blk, ptr);
+                                    self.s.m.select(store_blk, act, v, prev)
+                                } else {
+                                    v
+                                };
+                                self.s.m.store(store_blk, ptr, v_store);
+                            }
+                        }
+                    } else {
+                        // Non-two-pass loop sharing the same group: mark `q2_hit = 1` so shared
+                        // post-loop metadata queries read directly from `rq`.
+                        let q2_store = if let Some(act) = active_ray {
+                            let prev = self.s.m.load(store_blk, q2_slot);
+                            self.s.m.select(store_blk, act, one, prev)
+                        } else {
+                            one
+                        };
+                        self.s.m.store(store_blk, q2_slot, q2_store);
+                    }
+                }
                 if let Some(tp) = emitted.two_pass_post {
                     self.two_pass_post.insert(idx, (rl.exit_block, tp));
                 }
@@ -424,31 +480,35 @@ impl<'a> Lower<'a> {
                     && let Some(pending) = emitted.pending_anyhit
                 {
                     let rq = self.ray_queries[rl.rq_group];
+                    // ARCH-12: Lower Pass 1's out-of-loop `Committed*` AnyHit copy immediately
+                    // before Pass 2's clean `while (Proceed())` copy lowers in the main loop.
                     if let Some(spec) = &pending.spec {
-                        self.ray_anyhit_spec_phi.insert(idx, spec.spec_phi);
-                    } else {
-                        for &(val_id, ci) in &ah.inputs {
-                            if matches!(
+                        let (p1_tail_blk, p1_next_vals) =
+                            self.lower_anyhit_pass1(idx, ah, spec, &ray_skipped_insts)?;
+                        self.ray_fno_spec_p1.insert(idx, (p1_tail_blk, p1_next_vals));
+                    }
+                    // Pass 2 (and non-speculative AnyHit): lazy `Candidate*` inputs, zero `spec_phi`.
+                    for &(val_id, ci) in &ah.inputs {
+                        if matches!(
+                            ci,
+                            crate::emit::rayquery_lift::CandidateInput::RayT
+                                | crate::emit::rayquery_lift::CandidateInput::Bary(_)
+                                | crate::emit::rayquery_lift::CandidateInput::FrontFace
+                        ) {
+                            let hoist_blk = if matches!(
                                 ci,
                                 crate::emit::rayquery_lift::CandidateInput::RayT
-                                    | crate::emit::rayquery_lift::CandidateInput::Bary(_)
-                                    | crate::emit::rayquery_lift::CandidateInput::FrontFace
                             ) {
-                                let hoist_blk = if matches!(
-                                    ci,
-                                    crate::emit::rayquery_lift::CandidateInput::RayT
-                                ) {
-                                    self.anyhit_ray_t_hoist_block(
-                                        p,
-                                        ah,
-                                        val_id,
-                                        pending.anyhit_bridge_blk,
-                                    )
-                                } else {
-                                    pending.anyhit_bridge_blk
-                                };
-                                self.cand_inputs.insert(val_id, (hoist_blk, rq, ci));
-                            }
+                                self.anyhit_ray_t_hoist_block(
+                                    p,
+                                    ah,
+                                    val_id,
+                                    pending.anyhit_bridge_blk,
+                                )
+                            } else {
+                                pending.anyhit_bridge_blk
+                            };
+                            self.cand_inputs.insert(val_id, (hoist_blk, rq, ci));
                         }
                     }
                     for &(atom_v, const_b) in &ah.const_lane_atoms {
@@ -552,40 +612,30 @@ impl<'a> Lower<'a> {
                     next_vals.push(self.i32_of(sv.next).map_err(|w| unsupported(offset, w))?);
                 }
                 let tail_blk = self.cur;
-                if let Some(spec) = &pending.spec {
-                    self.s.m.terminate(
-                        tail_blk,
-                        Term::CondBr(
-                            spec.spec_phi,
-                            spec.spec_decide_blk,
-                            spec.non_spec_decide_blk,
-                        ),
-                    );
-                    self.s.m.terminate(
-                        spec.spec_decide_blk,
-                        Term::CondBr(accept, spec.after_blk, spec.p2_trace_blk),
-                    );
-                    self.s.m.terminate(
-                        spec.non_spec_decide_blk,
-                        Term::CondBr(accept, pending.do_commit_blk, pending.latch_blk),
-                    );
-                } else {
-                    self.s.m.terminate(
-                        tail_blk,
-                        Term::CondBr(accept, pending.do_commit_blk, pending.latch_blk),
-                    );
+                self.s.m.terminate(
+                    tail_blk,
+                    Term::CondBr(accept, pending.do_commit_blk, pending.latch_blk),
+                );
+                if let Some(spec) = &pending.spec
+                    && let Some((pt_phi, pt_latch, ct)) = spec.p2_t_track
+                {
+                    let mut pt_latch_inc = vec![(pt_phi, tail_blk), (ct, pending.do_commit_blk)];
+                    if let Some(cb) = pending.cand_check_blk {
+                        pt_latch_inc.push((pt_phi, cb));
+                    }
+                    self.s.m.set_phi(pt_latch, pt_latch_inc);
                 }
-                let reject_pred = pending
+                let p1_info = pending
                     .spec
                     .as_ref()
-                    .map_or(tail_blk, |spec| spec.non_spec_decide_blk);
+                    .and_then(|_| self.ray_fno_spec_p1.remove(&loop_idx));
                 for k in 0..ah.state_vars.len() {
                     let back_val = if let Some(cb) = pending.cand_check_blk {
                         self.s.m.set_phi(
                             pending.latch_phis[k],
                             vec![
                                 (pending.state_phis[k], cb),
-                                (next_vals[k], reject_pred),
+                                (next_vals[k], tail_blk),
                                 (next_vals[k], pending.do_commit_blk),
                             ],
                         );
@@ -593,30 +643,24 @@ impl<'a> Lower<'a> {
                     } else {
                         next_vals[k]
                     };
-                    if let Some(spec) = &pending.spec {
-                        let mut hdr_inc = vec![
-                            (pending.init_vals[k], spec.p1_check_blk),
-                            (pending.init_vals[k], spec.spec_decide_blk),
+                    // Guard 3 (State-Var Reset Rule): Pass 2's `state_phis[k]` ALWAYS starts from
+                    // `init_vals[k]` on `pending.start_blk` (`p2_trace_blk` when un-fused `fno_spec`).
+                    self.s.m.set_phi(
+                        pending.state_phis[k],
+                        vec![
+                            (pending.init_vals[k], pending.start_blk),
                             (back_val, pending.latch_blk),
-                        ];
-                        if let Some(bypass) = spec.dyn_bypass_blk {
-                            hdr_inc.push((pending.init_vals[k], bypass));
-                        }
-                        self.s.m.set_phi(pending.state_phis[k], hdr_inc);
+                        ],
+                    );
+                    if let Some(spec) = &pending.spec {
+                        let (p1_tail_blk, ref p1_next_vals) =
+                            *p1_info.as_ref().expect("pass 1 fno_spec info");
                         self.s.m.set_phi(
                             spec.final_state_phis[k],
                             vec![
                                 (pending.init_vals[k], spec.p1_check_blk),
-                                (next_vals[k], spec.spec_decide_blk),
-                                (pending.state_phis[k], spec.proceed_blk),
-                            ],
-                        );
-                    } else {
-                        self.s.m.set_phi(
-                            pending.state_phis[k],
-                            vec![
-                                (pending.init_vals[k], pending.start_blk),
-                                (back_val, pending.latch_blk),
+                                (p1_next_vals[k], p1_tail_blk),
+                                (pending.state_phis[k], spec.p2_exit_blk),
                             ],
                         );
                     }

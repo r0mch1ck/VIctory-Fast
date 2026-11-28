@@ -1379,6 +1379,7 @@
                 fallback: Some(Value(0)),
             }],
             committed_meta_loads: vec![],
+            direct_normals: vec![],
         };
 
         let rq = lower.s.allocate_ray_query(entry, flags);
@@ -1387,7 +1388,6 @@
         let ten_f = lower.s.m.i32(10.0f32.to_bits());
         let inputs = ResolvedRayInputs {
             rq,
-            rq_opaque: None,
             two_pass_early_fields: None,
             tlas,
             active_ray: None,
@@ -1398,8 +1398,8 @@
             instance_mask: None,
             ray_flags: None,
             group_const_flags: flags,
-            group_opaque_const_flags: 0,
             fbt_split_mask: 0,
+            fbt_mirror_tlas: false,
             init_min_front_t: None,
             anyhit_inits: vec![],
             anyhit_entry_dxil: Some(ah_head),
@@ -1490,7 +1490,6 @@
         let dom_blk = lower.s.m.new_block();
         let child_blk = lower.s.m.new_block();
         let rq = lower.s.allocate_ray_query(entry, ray_flag::CULL_OPAQUE);
-        let q1 = lower.s.allocate_ray_query(entry, ray_flag::CULL_NON_OPAQUE);
 
         // Simulate IR dominator chain: 0 -> 1 -> 2 (all in the same AnyHit body for bary test).
         lower.idom = vec![0, 0, 1];
@@ -1510,17 +1509,18 @@
             "CandidateTriangleBarycentrics in dominated IR block must reuse dominating query"
         );
 
-        // 2) `CommittedStatus` dedup: calling `committed_two_pass_preds` in block 1 and dominated
-        //    block 2 returns the exact same cached `(use_q2, use_q1)` SSA values.
-        lower.cur_ir = 1;
-        lower.cur = dom_blk;
-        let p1 = lower.committed_two_pass_preds((1, 0), 0, rq, q1);
-        let p1_again = lower.committed_two_pass_preds((1, 1), 0, rq, q1);
-        assert_eq!(p1, p1_again, "same-block CommittedStatus must be cached");
-        lower.cur_ir = 2;
-        lower.cur = child_blk;
-        let p2 = lower.committed_two_pass_preds((2, 0), 0, rq, q1);
-        assert_eq!(p1, p2, "dominated-block CommittedStatus must reuse cached predicates");
+        // 2) `committed_normal_cache` lookup reuses same/dominating block decoded normals.
+        let fake_norm = [
+            lower.s.m.f32(0),
+            lower.s.m.f32(0),
+            lower.s.m.f32(1.0f32.to_bits()),
+        ];
+        lower.committed_normal_cache.insert((0, 1), fake_norm);
+        assert_eq!(
+            lower.lookup_committed_normal(0, 2),
+            Some(fake_norm),
+            "dominated-block committed normal lookup must hit shared normal cache"
+        );
 
         // 3) `committed_meta_cache` lookup reuses same/dominating block metadata queries.
         let fake_val = vec![lower.s.m.i32(42)];
