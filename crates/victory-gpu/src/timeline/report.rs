@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
+use crate::host::{GpuClock, GpuTimes};
 
 use super::record::{COPY_QUEUE, DEPTH, Data, Event, Kind, RELAY_NO_MAP, frequency};
 
@@ -555,14 +556,16 @@ pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]
         busy += b.saturating_sub(a.max(reach));
         reach = reach.max(b);
     }
-    let _ = writeln!(
-        text,
-        "\nthe card, per frame: {:.2} ms running {:.1} submissions, {:.2} ms idle between them; of the idle time, by what the chain to the \
-         next submission was",
-        ms(busy) / frames,
-        runs.len() as f64 / frames,
-        ms(idle_all) / frames
-    );
+    if !runs.is_empty() {
+        let _ = writeln!(
+            text,
+            "\nthe card, per frame: {:.2} ms running {:.1} submissions, {:.2} ms idle between them; of the idle time, by what the chain to the \
+             next submission was",
+            ms(busy) / frames,
+            runs.len() as f64 / frames,
+            ms(idle_all) / frames
+        );
+    }
     let mut idle: Vec<(String, u64)> = idle.into_iter().collect();
     idle.sort_by_key(|i| std::cmp::Reverse(i.1));
     for (cause, sum) in idle.into_iter().take(30) {
@@ -682,6 +685,7 @@ pub(super) fn chrome(
     stacks: &[[usize; DEPTH]],
     threads: &Threads,
     lost: usize,
+    clock: GpuClock,
     out: &mut impl std::io::Write,
 ) -> std::io::Result<()> {
     let start = trace.events.first().map_or(0, |e| e.t0);
@@ -796,28 +800,49 @@ pub(super) fn chrome(
             }
         }
     }
-    writeln!(out, "\n],\"victoryRelay\":{{\"version\":1,\"lostEvents\":{lost}}}}}")
+    let status = if matches!(clock, GpuClock::Verified(_)) { "available" } else { "unavailable" };
+    write!(out, "\n],\"victoryRelay\":{{\"version\":1,\"lostEvents\":{lost}}},\"victoryGpuClock\":{{\"status\":\"{status}\",\"reason\":\"{}\"", clock.reason())?;
+    if let Some(w) = clock.witness() {
+        write!(out, ",\"sentQpc\":\"{}\",\"doneQpc\":\"{}\",\"projectedQpc\":\"{}\",\"toleranceTicks\":{},\"fence\":\"{}\",\"completedFence\":\"{}\"", w.sent, w.done, w.projected, w.tolerance, w.fence, w.completed)?;
+    }
+    writeln!(out, "}}}}")
 }
 
 /// Writes both files.
-pub(super) fn write(file: &std::path::Path, data: Data, before: &Threads, after: &Threads, stamps: Vec<(u64, u64)>) {
+pub(super) fn write(file: &std::path::Path, data: Data, before: &Threads, after: &Threads, stamps: GpuTimes) {
     let mut names = Names::new();
     let (events, lost) = (data.events.len(), data.lost);
-    let trace = Trace::new(data.events, &stamps);
+    let trace = Trace::new(data.events, &stamps.spans);
     let mut text = summary(&trace, &mut names, &data.stacks, before, after);
+    let _ = writeln!(text, "\nGPU clock: {}", stamps.clock.reason());
     if lost > 0 {
         let _ = writeln!(text, "\n{lost} reserved events were not recovered");
     }
     let beside = file.with_extension("txt");
     let written = std::fs::write(&beside, text).and_then(|()| {
         let mut out = std::io::BufWriter::new(std::fs::File::create(file)?);
-        chrome(&trace, &mut names, &data.stacks, after, lost, &mut out)?;
+        chrome(&trace, &mut names, &data.stacks, after, lost, stamps.clock, &mut out)?;
         std::io::Write::flush(&mut out)
     });
     match written {
         Ok(()) => tracing::info!(file = %file.display(), summary = %beside.display(), events, lost, "the timeline is written"),
         Err(e) => tracing::warn!(error = %e, file = %file.display(), "the timeline could not be written"),
     }
+}
+
+/// Write the CPU bounds and submission of the hardware test with the actual
+/// validator result, through the same writer used at the end of a capture.
+#[cfg(test)]
+pub(crate) fn write_clock_test(file: &std::path::Path, stamps: GpuTimes, sent: u64, done: u64, fence: u64, slot: usize) {
+    let thread = super::record::thread();
+    let event = |kind, name, t0, t1, a, b| Event { kind, name, t0, t1, a, b, thread, cpu: 0, stack: 0 };
+    let events = vec![
+        event(Kind::Frame, "present", sent, sent, 0, 0),
+        event(Kind::Sent, "ExecuteCommandLists", sent, sent, fence, slot as u64 + 1),
+        event(Kind::Span, "CPU submit through completed Direct fence", sent, done, 0, 0),
+        event(Kind::Frame, "present", done, done, 0, 0),
+    ];
+    write(file, Data { events, stacks: Vec::new(), lost: 0 }, &Threads::default(), &Threads::default(), stamps);
 }
 
 #[cfg(test)]
@@ -831,7 +856,7 @@ mod tests {
     fn relay_trace_identifies_its_format_even_without_plans() {
         let trace = Trace::new(Vec::new(), &[]);
         let mut json = Vec::new();
-        chrome(&trace, &mut Names::new(), &[], &Threads::default(), 0, &mut json).unwrap();
+        chrome(&trace, &mut Names::new(), &[], &Threads::default(), 0, GpuClock::NO_SUBMISSIONS, &mut json).unwrap();
         let json = String::from_utf8(json).unwrap();
         assert!(json.contains("\"victoryRelay\":{\"version\":1,\"lostEvents\":0}"), "{json}");
     }
@@ -844,7 +869,7 @@ mod tests {
             event(Kind::RelayPlan, super::super::record::RELAY_SELECT, 4, (5, 8), fence, 0),
         ];
         let mut json = Vec::new();
-        chrome(&Trace::new(raw, &[]), &mut Names::new(), &[], &Threads::default(), 2, &mut json).unwrap();
+        chrome(&Trace::new(raw, &[]), &mut Names::new(), &[], &Threads::default(), 2, GpuClock::NO_SUBMISSIONS, &mut json).unwrap();
         let json = String::from_utf8(json).unwrap();
         assert!(json.contains("\"lostEvents\":2"));
         assert!(!json.contains("relay plan selection"));
@@ -855,9 +880,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("trace.json");
         let data = Data { events: Vec::new(), stacks: Vec::new(), lost: 2 };
-        write(&path, data, &Threads::default(), &Threads::default(), Vec::new());
+        write(&path, data, &Threads::default(), &Threads::default(), GpuTimes::unavailable("no-submissions"));
         let text = std::fs::read_to_string(path.with_extension("txt")).unwrap();
         assert!(text.contains("2 reserved events were not recovered"));
+        let json = std::fs::read_to_string(path).unwrap();
+        assert!(json.contains("\"victoryGpuClock\":{\"status\":\"unavailable\",\"reason\":\"no-submissions\""));
     }
 
     #[test]
@@ -892,7 +919,7 @@ mod tests {
         assert_eq!(data.lost, 0);
         let trace = Trace::new(data.events, &[]);
         let mut bytes = Vec::new();
-        chrome(&trace, &mut Names::new(), &data.stacks, &Threads::default(), data.lost, &mut bytes).unwrap();
+        chrome(&trace, &mut Names::new(), &data.stacks, &Threads::default(), data.lost, GpuClock::NO_SUBMISSIONS, &mut bytes).unwrap();
         let json = std::str::from_utf8(&bytes).unwrap();
         assert!(json.contains("\"fence\":\"101\",\"ranges\":3,\"declared\":6,\"wanted\":4,\"unique\":3"));
         assert!(json.contains("\"fence\":\"102\",\"ranges\":1,\"declared\":0,\"wanted\":0,\"unique\":0"));
@@ -1058,7 +1085,7 @@ mod tests {
         let sites: Vec<String> = data.stacks.iter().map(|s| names.site(s)).collect();
         assert!(sites.iter().any(|s| s.contains("real_waits_are_recorded")), "{sites:?}");
         let mut json = Vec::new();
-        chrome(&trace, &mut names, &data.stacks, &Threads::now(), data.lost, &mut json).unwrap();
+        chrome(&trace, &mut names, &data.stacks, &Threads::now(), data.lost, GpuClock::NO_SUBMISSIONS, &mut json).unwrap();
         assert!(json.starts_with(b"{\"traceEvents\""));
         let text = summary(&trace, &mut names, &data.stacks, &Threads::now(), &Threads::now());
         assert!(text.contains("frames in"));
