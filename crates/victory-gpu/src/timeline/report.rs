@@ -556,14 +556,16 @@ pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]
         busy += b.saturating_sub(a.max(reach));
         reach = reach.max(b);
     }
-    let _ = writeln!(
-        text,
-        "\nthe card, per frame: {:.2} ms running {:.1} submissions, {:.2} ms idle between them; of the idle time, by what the chain to the \
-         next submission was",
-        ms(busy) / frames,
-        runs.len() as f64 / frames,
-        ms(idle_all) / frames
-    );
+    if !runs.is_empty() {
+        let _ = writeln!(
+            text,
+            "\nthe card, per frame: {:.2} ms running {:.1} submissions, {:.2} ms idle between them; of the idle time, by what the chain to the \
+             next submission was",
+            ms(busy) / frames,
+            runs.len() as f64 / frames,
+            ms(idle_all) / frames
+        );
+    }
     let mut idle: Vec<(String, u64)> = idle.into_iter().collect();
     idle.sort_by_key(|i| std::cmp::Reverse(i.1));
     for (cause, sum) in idle.into_iter().take(30) {

@@ -27,6 +27,8 @@ struct Stamps {
     /// The card's ticks and the PC's counter at one moment.
     calibrated: Calibration,
     check_fence: ID3D12Fence,
+    // A closed capture with reserved slots needs a marker behind its senders.
+    needs_barrier: std::sync::atomic::AtomicBool,
     // The latest marker that could use the private slot. MAX after a failed Signal.
     check_value: Mutex<u64>,
 }
@@ -74,8 +76,18 @@ pub(super) fn lists(at: usize) -> Option<(ID3D12CommandList, ID3D12CommandList)>
 /// By place, from when to when a submission ran on the card, in ticks of
 /// the PC's counter. Once the card has run them.
 pub(crate) fn timeline_stamps() -> GpuTimes {
-    let next = NEXT.load(Ordering::Relaxed);
+    if STAMPS.get().is_none_or(Option::is_none) {
+        return GpuTimes::unavailable("timestamp-setup-unavailable");
+    }
+    let next = NEXT.swap(DISABLED, Ordering::AcqRel);
     if next >= DISABLED {
+        // A busy sender may have prevented the previous marker. Retire that
+        // capture without presenting its old timestamps as this window's work.
+        if let (Some(Some(stamps)), Some(host)) = (STAMPS.get(), host())
+            && stamps.needs_barrier.load(Ordering::Acquire)
+        {
+            let _ = stamps.check(host);
+        }
         return GpuTimes::unavailable("previous-validation-unfinished");
     }
     times(next.min(MOST))
@@ -83,21 +95,30 @@ pub(crate) fn timeline_stamps() -> GpuTimes {
 
 /// The stamps are used from the first again, for the next timeline.
 pub(crate) fn timeline_restart() {
-    if let Some(Some(stamps)) = STAMPS.get() {
+    if let (Some(Some(stamps)), Some(host)) = (STAMPS.get(), host()) {
+        // Even with zero reservations, a sender could have read timeline::on
+        // and paused before NEXT.fetch_add. It holds this lock across both.
+        let Ok(_senders) = host.submitted.try_lock() else {
+            NEXT.store(DISABLED, Ordering::Relaxed);
+            return;
+        };
         let ready = stamps.check_value.try_lock().is_ok_and(|value| {
             // SAFETY: a plain query on the private, live fence.
             let completed = unsafe { stamps.check_fence.GetCompletedValue() };
-            *value != u64::MAX && completed != u64::MAX && completed >= *value
+            !stamps.needs_barrier.load(Ordering::Acquire)
+                && *value != u64::MAX
+                && completed != u64::MAX
+                && completed >= *value
         });
         if !ready {
             NEXT.store(DISABLED, Ordering::Relaxed);
             return;
         }
-        // SAFETY: the mapping holds twice `MOST` tick counts; the card wrote
-        // them some frames ago.
+        // SAFETY: the sender lock excludes new slots, and the ordered marker
+        // retired prior reservations before these slots are cleared.
         unsafe { std::ptr::write_bytes(stamps.back as *mut u8, 0, 16 * MOST) };
+        NEXT.store(0, Ordering::Release);
     }
-    NEXT.store(0, Ordering::Relaxed);
 }
 
 /// The first `taken` of them.
@@ -111,7 +132,8 @@ fn times(taken: usize) -> GpuTimes {
             clock: GpuClock::NO_SUBMISSIONS,
         };
     }
-    let (projection, clock) = match stamps.check(&host.queue) {
+    stamps.needs_barrier.store(true, Ordering::Release);
+    let (projection, clock, marker) = match stamps.check(host) {
         Ok(value) => value,
         Err(reason) => return GpuTimes::unavailable(reason),
     };
@@ -124,6 +146,13 @@ fn times(taken: usize) -> GpuTimes {
     // SAFETY: the private marker completed behind the submissions. The mapping
     // holds two arrays of MOST query results followed by the marker's result.
     let back = unsafe { std::slice::from_raw_parts(stamps.back as *const u64, CHECK_SLOT) };
+    if (0..taken).any(|at| {
+        back[at] != 0
+            && back[MOST + at] != 0
+            && (back[MOST + at] < back[at] || back[MOST + at] > marker)
+    }) {
+        return GpuTimes::unavailable("query-outside-validation-order");
+    }
     let spans = (0..taken)
         .map(|at| match (back[at], back[MOST + at]) {
             (from, to) if from != 0 && to >= from => projection
@@ -150,9 +179,10 @@ fn calibration(queue: &ID3D12CommandQueue) -> windows::core::Result<Calibration>
 }
 
 impl Stamps {
-    /// One private command after the capture. No title or submission lock is
-    /// held. A timeout retains the marker, its mapping and its fence for later.
-    fn check(&self, queue: &ID3D12CommandQueue) -> Result<(Projection, GpuClock), &'static str> {
+    /// One private command after the capture. A submission lock orders its
+    /// enqueue; polling runs without that lock. A timeout retains the resources.
+    fn check(&self, host: &Host) -> Result<(Projection, GpuClock, u64), &'static str> {
+        let queue = &host.queue;
         let mut last = self.check_value.try_lock().map_err(|_| "validation-busy")?;
         // SAFETY: this lock gives the marker one owner, and its resources live
         // for the process. Check the previous fence before reusing the list.
@@ -171,6 +201,12 @@ impl Stamps {
             .filter(|&n| n != u64::MAX)
             .ok_or("validation-fence-exhausted")?;
         let command = [Some(self.lists[CHECK_SLOT].clone())];
+        // The title holds this lock from before reserving a timestamp until
+        // enqueueing it. Never wait for it or hold it while polling.
+        let senders = host
+            .submitted
+            .try_lock()
+            .map_err(|_| "validation-submit-busy")?;
         let started = std::time::Instant::now();
         let sent = crate::timeline::ticks();
         *last = value;
@@ -181,6 +217,8 @@ impl Stamps {
                 return Err("validation-signal-failed");
             }
         }
+        self.needs_barrier.store(false, Ordering::Release);
+        drop(senders);
         let completed = loop {
             let completed = unsafe { self.check_fence.GetCompletedValue() };
             if completed == u64::MAX {
@@ -212,7 +250,7 @@ impl Stamps {
             gpu_hz,
         )?;
         let clock = GpuClock::check(&projection, raw, sent, done, value, completed);
-        Ok((projection, clock))
+        Ok((projection, clock, raw))
     }
 }
 
@@ -266,6 +304,7 @@ impl Host {
                 _kept: (allocator, heap, buffer),
                 calibrated: calibration(&self.queue)?,
                 check_fence: self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                needs_barrier: std::sync::atomic::AtomicBool::new(false),
                 check_value: Mutex::new(0),
             })
         }
@@ -352,5 +391,25 @@ mod tests {
             json.contains(&format!("\"name\":\"submission {fence}\"")),
             verified
         );
+        let text = std::fs::read_to_string(file.with_extension("txt")).unwrap();
+        assert!(verified || !text.contains("the card, per frame:"));
+
+        // A sender paused after reservation prevents both the marker and reuse.
+        let sender = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(super::times(1).clock.reason(), "validation-submit-busy");
+        timeline_restart();
+        assert!(NEXT.load(Ordering::Relaxed) >= DISABLED);
+        drop(sender);
+        timeline_restart();
+        assert!(
+            NEXT.load(Ordering::Relaxed) >= DISABLED,
+            "an old fence cannot retire this capture"
+        );
+        assert_eq!(
+            timeline_stamps().clock.reason(),
+            "previous-validation-unfinished"
+        );
+        timeline_restart();
+        assert_eq!(NEXT.load(Ordering::Relaxed), 0);
     }
 }
