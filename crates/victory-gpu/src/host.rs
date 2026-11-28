@@ -5180,39 +5180,19 @@ enum FlaggedPieces {
     Runs(Vec<FlaggedRun>),
 }
 
-fn flagged_pieces(mut flags: impl Iterator<Item = (usize, u32, bool)>) -> FlaggedPieces {
-    // Evaluate each flag once, retaining only a bounded prefix to choose the representation.
-    let mut prefix = [(0usize, 0u32, false); 32];
-    let mut len = 0;
-    let mut previous: Option<(usize, u32)> = None;
-    let mut streak = 0;
-    while len < prefix.len() {
-        let Some(flag @ (copy, piece, wanted)) = flags.next() else { break };
-        prefix[len] = flag;
-        len += 1;
-        if wanted {
-            streak = if previous.is_some_and(|(c, p)| c == copy && piece > p && piece - p == 1) { streak + 1 } else { 1 };
-            previous = Some((copy, piece));
-            if streak >= 8 {
-                break;
-            }
-        } else {
-            streak = 0;
-            previous = None;
-        }
-    }
-    let all = prefix[..len].iter().copied().chain(flags);
-    if streak < 8 {
-        let mut points: Vec<_> = all.filter_map(|(copy, piece, wanted)| wanted.then_some((copy, piece))).collect();
+fn flagged_pieces(flags: impl Iterator<Item = (usize, u32, bool)>) -> FlaggedPieces {
+    let mut all_wanted = true;
+    let mut points: Vec<_> = flags.filter_map(|(copy, piece, wanted)| {
+        all_wanted &= wanted;
+        wanted.then_some((copy, piece))
+    }).collect();
+    if !all_wanted {
         points.sort_unstable();
         points.dedup();
         return FlaggedPieces::Points(points);
     }
     let mut runs: Vec<FlaggedRun> = Vec::new();
-    for (copy, piece, wanted) in all {
-        if !wanted {
-            continue;
-        }
+    for (copy, piece) in points {
         if let Some(last) = runs.last_mut() {
             if last.copy == copy && piece > last.last && piece - last.last == 1 {
                 last.last = piece;
@@ -5342,13 +5322,19 @@ mod relay_tests {
     }
 
     #[test]
-    fn adaptive_representations_evaluate_each_flag_once() {
+    fn representations_evaluate_each_flag_once() {
         use std::cell::Cell;
         let evaluated = Cell::new(0);
         let dense = flagged_pieces((0..40).map(|p| { evaluated.set(evaluated.get() + 1); (1, p, true) }));
         assert!(matches!(dense, FlaggedPieces::Runs(_)));
         assert_eq!(evaluated.get(), 40);
         assert_eq!(flagged_in_range(&dense, 1, 38, 4).collect::<Vec<_>>(), [0, 1]);
+        let mixed = flagged_pieces((0..40).map(|p| (1, p, p != 39)));
+        assert!(matches!(mixed, FlaggedPieces::Points(_)));
+        assert_eq!(flagged_in_range(&mixed, 1, 38, 2).collect::<Vec<_>>(), [0]);
+        let reordered = flagged_pieces([(1, 8, true), (1, 9, true), (1, 4, true), (1, 5, true),
+            (1, 7, true), (1, 8, true), (1, 6, true)].into_iter());
+        assert_eq!(flagged_in_range(&reordered, 1, 4, 6).collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5]);
         let upper = flagged_pieces((0..8).map(|p| (1, p, true)).chain([(1, u32::MAX, true)]));
         assert_eq!(flagged_in_range(&upper, 1, u32::MAX - 1, 4).collect::<Vec<_>>(), [1]);
         evaluated.set(0);
