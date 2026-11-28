@@ -2301,10 +2301,10 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 
 /// Device method.
 pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
-    if let Some([lo, hi, size, _]) = words(desc) {
-        let address = u64::from(lo) | u64::from(hi) << 32;
-        record(handle, View::Constant(address, size));
-    }
+    // A null description overwrites any view already stored in the slot.
+    let [lo, hi, size, _] = words(desc).unwrap_or_default();
+    let address = u64::from(lo) | u64::from(hi) << 32;
+    record(handle, View::Constant(address, size));
 }
 
 /// Device method.
@@ -2676,6 +2676,27 @@ mod tests {
         slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
         // SAFETY: this allocation belongs to the test.
         unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn null_cbv_overwrites_the_previous_descriptor() {
+        let device = std::ptr::null();
+        let mut slots = [[0u64; 4]; 2];
+        let first = slots[0].as_mut_ptr() as u64;
+        let second = slots[1].as_mut_ptr() as u64;
+        let live = [0x1000, 1, 256, 0];
+        create_cbv(device, &live, first);
+        create_cbv(device, &live, second);
+        assert_eq!(view(first), Some(View::Constant(0x1_0000_1000, 256)));
+        create_cbv(device, std::ptr::null(), first);
+        assert_eq!(view(first), Some(View::Constant(0, 0)));
+
+        create_srv(device, device, std::ptr::null(), first);
+        assert_eq!(view(first), Some(View::Shader(0, None)));
+        create_cbv(device, std::ptr::null(), first);
+        create_cbv(device, std::ptr::null(), first);
+        assert_eq!(view(first), Some(View::Constant(0, 0)));
+        assert_eq!(view(second), Some(View::Constant(0x1_0000_1000, 256)));
     }
 
     #[test]
