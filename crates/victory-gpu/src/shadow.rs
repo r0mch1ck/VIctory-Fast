@@ -433,8 +433,9 @@ struct Card {
     /// ([`card_dirty`]), kept until a fetch sent after it has been merged.
     /// Locked inside `dirty`'s lock.
     sent: Mutex<SentRuns>,
-    /// Whether something was put into `dirty` since it was last taken.
-    touched: std::sync::atomic::AtomicBool,
+    /// Assigned under the address registry's lock before publication. Zero
+    /// means the card is not registered. Guest addresses can be reused.
+    registration: AtomicU64,
     /// Per 64 KiB piece: 1 if the CPU side modified the piece since its hash in
     /// `before` was last updated (or `before` was just created). Empty until
     /// `before` exists.
@@ -458,12 +459,23 @@ impl Card {
             before_init: Mutex::new(()),
             dirty: Mutex::default(),
             sent: Mutex::default(),
-            touched: Default::default(),
+            registration: AtomicU64::new(0),
             hash_stale: Mutex::default(),
             gpu_only: Mutex::default(),
             gpu_only_bitmap,
             size,
         }
+    }
+
+    fn take_uploads(&self, sent_as: u64, fetched: u64, track_sent: bool) -> Vec<(usize, usize)> {
+        let mut dirty = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        let ranges = joined(std::mem::take(&mut *dirty));
+        if track_sent {
+            let mut sent = self.sent.lock().unwrap_or_else(|e| e.into_inner());
+            sent.forget(fetched);
+            sent.note_joined(sent_as, ranges.clone());
+        }
+        ranges
     }
 }
 
@@ -1561,17 +1573,179 @@ pub(crate) fn card_room_kept() -> u64 {
     )
 }
 
-/// The copies in the card's memory: `(start, end, weak)` so overlap checks
-/// (`send_copied`) skip non-overlapping buffers without upgrading `Weak`.
-static CARDED: Mutex<Vec<(u64, u64, std::sync::Weak<Shadow>)>> = Mutex::new(Vec::new());
+struct RegisteredCard {
+    order: u64,
+    start: u64,
+    end: u64,
+    shadow: std::sync::Weak<Shadow>,
+}
+
+/// Kept in registration order. The bounds let `send_copied` skip
+/// non-overlapping cards without upgrading their weak references.
+static CARDED: Mutex<Vec<RegisteredCard>> = Mutex::new(Vec::new());
+static RETIRED_CARDS: AtomicUsize = AtomicUsize::new(0);
+const CARD_PRUNE_BATCH: usize = 64;
+
+/// A writer enqueues a registration only while changing its card's dirty
+/// list from empty to nonempty. Drains release this mutex before looking
+/// up registrations or taking a card's dirty lock.
+struct ChangedCards {
+    orders: Mutex<Vec<u64>>,
+    pending: std::sync::atomic::AtomicBool,
+}
+
+impl ChangedCards {
+    const fn new() -> Self {
+        Self { orders: Mutex::new(Vec::new()), pending: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    fn publish(&self, order: u64) {
+        let mut orders = self.orders.lock().unwrap_or_else(|e| e.into_inner());
+        orders.push(order);
+        self.pending.store(true, Ordering::Release);
+    }
+
+    fn record(&self, card: &Card, runs: impl Iterator<Item = (usize, usize)>) {
+        let most = runs.size_hint().0;
+        let mut runs = runs.filter(|r| r.0 < r.1).peekable();
+        if runs.peek().is_none() {
+            return;
+        }
+        let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        let was_empty = dirty.is_empty();
+        dirty.reserve(most);
+        for (from, to) in runs {
+            match dirty.last_mut() {
+                Some(last) if from <= last.1 && to >= last.0 => *last = (last.0.min(from), last.1.max(to)),
+                _ => dirty.push((from, to)),
+            }
+        }
+        // A concurrent drain either takes these bytes under this same lock,
+        // or already emptied the list, in which case this publishes a new turn.
+        let order = card.registration.load(Ordering::Relaxed);
+        if was_empty && order != 0 {
+            self.publish(order);
+        }
+    }
+
+    fn take(&self) -> Vec<u64> {
+        if !self.pending.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut orders = self.orders.lock().unwrap_or_else(|e| e.into_inner());
+        self.pending.store(false, Ordering::Relaxed);
+        std::mem::take(&mut *orders)
+    }
+
+    /// Bound pending numbers when resources are made, written and released
+    /// for a long time without submitting. Never take a card lock here.
+    fn discard_retired(&self, live: &[RegisteredCard]) {
+        let mut orders = self.orders.lock().unwrap_or_else(|e| e.into_inner());
+        if orders.len() > live.len().saturating_mul(2).max(CARD_PRUNE_BATCH) {
+            orders.retain(|order| live.binary_search_by_key(order, |entry| entry.order).is_ok());
+            self.pending.store(!orders.is_empty(), Ordering::Release);
+        }
+    }
+}
+
+static CHANGED_CARDS: ChangedCards = ChangedCards::new();
+
+#[cfg(test)]
+mod changed_card_tests {
+    use super::*;
+
+    #[test]
+    fn writes_on_each_side_of_a_snapshot_keep_their_bytes_and_send_numbers() {
+        let changes = ChangedCards::new();
+        let (staging, _) = CpuStaging::alloc(65536).unwrap();
+        let card = Card::new(CardStaging::Cpu(staging), 65536);
+        card.registration.store(19, Ordering::Relaxed);
+
+        changes.record(&card, [(16, 24), (0, 0)].into_iter());
+        changes.record(&card, [(48, 52)].into_iter());
+        assert_eq!(changes.take(), [19]);
+        // The consumer has taken the queue but has not yet taken this
+        // card's ranges. These writes join that send.
+        std::thread::scope(|threads| {
+            threads.spawn(|| changes.record(&card, [(24, 32), (8, 16)].into_iter()));
+        });
+        assert!(changes.take().is_empty());
+        assert_eq!(card.take_uploads(71, 0, true), [(8, 32), (48, 52)]);
+
+        changes.record(&card, [(32, 40), (3, 3)].into_iter());
+        let gate = std::sync::Barrier::new(2);
+        let turns = std::thread::scope(|threads| {
+            let other = threads.spawn(|| { gate.wait(); changes.take() });
+            gate.wait();
+            let mut mine = changes.take();
+            mine.extend(other.join().unwrap());
+            mine
+        });
+        assert_eq!(turns, [19]);
+        assert_eq!(card.take_uploads(72, 0, true), [(32, 40)]);
+        let mut later = Vec::new();
+        card.sent.lock().unwrap().near(71, 0, 64, &mut later);
+        assert_eq!(later, [(32, 40)]);
+        assert!(changes.take().is_empty());
+    }
+
+    #[test]
+    fn pruning_between_submissions_keeps_the_pending_live_registrations() {
+        let changes = ChangedCards::new();
+        for order in (1..=1000).rev() {
+            changes.publish(order);
+        }
+        let live = [4, 307, 996].map(|order| RegisteredCard {
+            order,
+            start: 0,
+            end: 8,
+            shadow: std::sync::Weak::new(),
+        });
+        changes.discard_retired(&live);
+        assert_eq!(changes.take(), [996, 307, 4]);
+        assert!(changes.take().is_empty());
+    }
+}
+
+fn prune_retired_cards(cards: &mut Vec<RegisteredCard>) {
+    if RETIRED_CARDS.swap(0, Ordering::AcqRel) != 0 {
+        cards.retain(|entry| entry.shadow.strong_count() != 0);
+    }
+}
+
+/// Reclaim Weak allocations in batches during streaming. A final group
+/// smaller than one batch is reclaimed within another 64 submissions.
+fn card_prune_due() -> bool {
+    static CALLS_WITH_RETIRED: AtomicUsize = AtomicUsize::new(0);
+    let retired = RETIRED_CARDS.load(Ordering::Acquire);
+    retired >= CARD_PRUNE_BATCH
+        || (retired != 0 && CALLS_WITH_RETIRED.fetch_add(1, Ordering::Relaxed).is_multiple_of(CARD_PRUNE_BATCH))
+}
 
 /// Fast-path bounding box `[min_start, max_end]` of `CARDED` (`max_end == 0` when empty).
 static CARDED_BOUNDS: [AtomicU64; 2] = [AtomicU64::new(u64::MAX), AtomicU64::new(0)];
 
 fn push_carded(shadow: &Arc<Shadow>) {
+    static NEXT_ORDER: AtomicU64 = AtomicU64::new(1);
+    let card = shadow.card.as_ref().expect("registering a card shadow");
     let start = shadow.start;
     let end = start.saturating_add(shadow.len);
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).push((start, end, Arc::downgrade(shadow)));
+    let mut cards = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+    // Registration churn without submissions must also release old Weak allocations.
+    if RETIRED_CARDS.load(Ordering::Relaxed) >= CARD_PRUNE_BATCH {
+        prune_retired_cards(&mut cards);
+        CHANGED_CARDS.discard_retired(&cards);
+    }
+    let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+    if card.registration.load(Ordering::Relaxed) != 0 {
+        return;
+    }
+    let order = NEXT_ORDER.fetch_add(1, Ordering::Relaxed);
+    cards.push(RegisteredCard { order, start, end, shadow: Arc::downgrade(shadow) });
+    card.registration.store(order, Ordering::Relaxed);
+    if !dirty.is_empty() {
+        CHANGED_CARDS.publish(order);
+    }
     CARDED_BOUNDS[0].fetch_min(start, Ordering::Relaxed);
     CARDED_BOUNDS[1].fetch_max(end, Ordering::Relaxed);
 }
@@ -1594,7 +1768,7 @@ pub(crate) fn card_stats() -> [u64; 10] {
     for (i, stat) in CARD_STATS.iter().enumerate() {
         out[i] = stat.swap(0, Ordering::Relaxed);
     }
-    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(_, _, w)| w.strong_count() > 0).count() as u64;
+    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|entry| entry.shadow.strong_count() > 0).count() as u64;
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
@@ -2054,36 +2228,46 @@ impl SentRuns {
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
-    let mut out = Vec::new();
-    let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
-    let fetched = RELAY_FETCHED.load(Ordering::Acquire);
-    carded.retain(|(_, _, weak)| {
-        let Some(shadow) = weak.upgrade() else {
-            return false;
-        };
-        let ranges = shadow
-            .card
-            .as_ref()
-            .filter(|c| c.touched.swap(false, Ordering::AcqRel))
-            .map(|c| {
-                let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = joined(std::mem::take(&mut *dirty));
-                if relay() {
-                    let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
-                    sent.forget(fetched);
-                    sent.note_joined(sent_as, ranges.clone());
+    let mut orders = CHANGED_CARDS.take();
+    let prune = card_prune_due();
+    if orders.is_empty() && !prune {
+        return Vec::new();
+    }
+    orders.sort_unstable();
+    let shadows = {
+        let mut cards = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+        if prune {
+            prune_retired_cards(&mut cards);
+        }
+        let mut rest = cards.as_slice();
+        let mut shadows = Vec::with_capacity(orders.len());
+        for order in orders {
+            if rest.first().is_some_and(|entry| entry.order < order) {
+                rest = &rest[rest.partition_point(|entry| entry.order < order)..];
+            }
+            if let Some((entry, next)) = rest.split_first()
+                && entry.order == order
+            {
+                if let Some(shadow) = entry.shadow.upgrade() {
+                    shadows.push(shadow);
                 }
-                ranges
-            })
-            .unwrap_or_default();
+                rest = next;
+            }
+        }
+        shadows
+    };
+    let fetched = RELAY_FETCHED.load(Ordering::Acquire);
+    let mut out = Vec::with_capacity(shadows.len());
+    for shadow in shadows {
+        let card = shadow.card.as_ref().expect("registered card shadow");
+        let ranges = card.take_uploads(sent_as, fetched, relay());
         if !ranges.is_empty() {
             if gpu_only_mode() > 0 {
                 shadow.gpu_only_note_upload(&ranges);
             }
             out.push((shadow, ranges));
         }
-        true
-    });
+    }
     out
 }
 
@@ -2177,9 +2361,9 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
     let mut hits: Vec<Arc<Shadow>> = Vec::new();
     {
         let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
-        for &(s_start, s_end, ref weak) in carded.iter() {
-            if s_start < d_end && s_end > d_start
-                && let Some(shadow) = weak.upgrade()
+        for entry in carded.iter() {
+            if entry.start < d_end && entry.end > d_start
+                && let Some(shadow) = entry.shadow.upgrade()
             {
                 hits.push(shadow);
             }
@@ -2204,7 +2388,7 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
 
 /// The copies in the card's memory (diagnostics: `crate::host::upcheck`).
 pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|(_, _, w)| w.upgrade()).collect()
+    CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|entry| entry.shadow.upgrade()).collect()
 }
 
 /// Ranges in order, those that overlap or touch as one.
@@ -4548,6 +4732,9 @@ impl Drop for Shadow {
             self.disarm_all_tripwires();
         }
         if let Some(card) = &mut self.card {
+            if card.registration.load(Ordering::Relaxed) != 0 {
+                RETIRED_CARDS.fetch_add(1, Ordering::Release);
+            }
             if window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
@@ -7171,24 +7358,9 @@ impl Shadow {
 
     /// [`Shadow::card_changed`] of each of `runs`.
     fn card_changed_runs(&self, runs: impl Iterator<Item = (usize, usize)>) {
-        let Some(card) = &self.card else {
-            return;
-        };
-        let most = runs.size_hint().0;
-        let mut runs = runs.filter(|r| r.0 < r.1).peekable();
-        if runs.peek().is_none() {
-            return;
+        if let Some(card) = &self.card {
+            CHANGED_CARDS.record(card, runs);
         }
-        let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
-        dirty.reserve(most);
-        for (from, to) in runs {
-            match dirty.last_mut() {
-                Some(last) if from <= last.1 && to >= last.0 => *last = (last.0.min(from), last.1.max(to)),
-                _ => dirty.push((from, to)),
-            }
-        }
-        // (Under the lock: what takes the list sees it or finds it set.)
-        card.touched.store(true, Ordering::Release);
     }
 
     /// Whether shaders were ever declared to write it.
