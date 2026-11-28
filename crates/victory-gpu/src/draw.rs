@@ -1478,9 +1478,63 @@ impl<T> HeapRanges<T> {
     }
 }
 
+/// Union of the two ascending, duplicate-free lists from the heap bitmaps.
+fn union_sorted_slots(mut kept: Vec<u32>, mut changed: Vec<u32>) -> Vec<u32> {
+    if changed.is_empty() || kept.last().is_some_and(|&last| last < changed[0]) {
+        kept.extend(changed);
+        return kept;
+    }
+    if kept.is_empty() || changed[changed.len() - 1] < kept[0] {
+        changed.extend(kept);
+        return changed;
+    }
+
+    let mut merged = Vec::with_capacity(kept.len() + changed.len());
+    let mut kept = kept.as_slice();
+    let mut changed = changed.as_slice();
+    while let (Some((&left, left_rest)), Some((&right, right_rest))) = (kept.split_first(), changed.split_first()) {
+        if left < right {
+            merged.push(left);
+            kept = left_rest;
+        } else {
+            merged.push(right);
+            changed = right_rest;
+            if left == right {
+                kept = left_rest;
+            }
+        }
+    }
+    merged.extend_from_slice(kept);
+    merged.extend_from_slice(changed);
+    merged
+}
+
 #[cfg(test)]
 mod heap_range_tests {
-    use super::{HEAP_ROUND, HeapRanges};
+    use super::{HEAP_ROUND, HeapRanges, union_sorted_slots};
+
+    #[test]
+    fn heap_slot_union_matches_sort_and_dedup() {
+        let mut state = 1u64;
+        let mut slot = || {
+            state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            (state >> 45) as u32
+        };
+        for (kept_len, changed_len) in [(0, 0), (0, 100), (100, 0), (3, 2000), (1024, 4096), (8192, 8192)] {
+            let mut kept: Vec<_> = (0..kept_len).map(|_| slot()).collect();
+            let mut changed: Vec<_> = (0..changed_len).map(|_| slot()).collect();
+            kept.sort_unstable();
+            kept.dedup();
+            changed.sort_unstable();
+            changed.dedup();
+            let mut expected = kept.clone();
+            expected.extend_from_slice(&changed);
+            expected.sort_unstable();
+            expected.dedup();
+            assert_eq!(union_sorted_slots(kept, changed), expected, "{kept_len} kept, {changed_len} changed");
+        }
+        assert_eq!(union_sorted_slots(vec![0, u32::MAX], vec![1, u32::MAX]), [0, 1, u32::MAX]);
+    }
 
     /// Round by round every slot is looked at again once, whatever was
     /// written between, and what a slot holds is what was found last.
@@ -1769,7 +1823,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let BufferSweep { passes, ranges, in_place, unwatched, shadow_spans, shadow_members, shadow_extras } = &mut *kept;
     let changed = host.buffer_changes();
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
-    let mut slots = if all {
+    let slots = if all {
         ranges.clear();
         in_place.clear();
         host.buffer_slots()
@@ -1777,14 +1831,10 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         // The written ones, and this pass's part of the others (validated in
         // place against cached keys/liveness instead of blindly clearing `part`).
         let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
-        let mut slots = host.buffer_slots_of(part, parts);
-        slots.extend(changed);
-        slots
+        union_sorted_slots(host.buffer_slots_of(part, parts), changed)
     } else {
         changed
     };
-    slots.sort_unstable();
-    slots.dedup();
     *passes += 1;
     // Whether the device was there before the pass: a view that removes
     // it is named below.
