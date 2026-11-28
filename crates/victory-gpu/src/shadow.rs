@@ -2335,6 +2335,7 @@ const DIFF_CHUNK: usize = 32;
 const AVX2_MIN_LEN: usize = 2048;
 
 /// Where `a` and `b` first differ within their common length.
+#[inline(always)]
 fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
     let len = a.len().min(b.len());
     #[cfg(target_arch = "x86_64")]
@@ -2344,16 +2345,21 @@ fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
         if a_edge[0] != b_edge[0] {
             return a_edge[0].iter().zip(&b_edge[0]).position(|(x, y)| x != y);
         }
+        const EDGE: usize = 4 * DIFF_CHUNK;
+        if let Some(i) = first_difference_portable(&a[DIFF_CHUNK..EDGE], &b[DIFF_CHUNK..EDGE]) {
+            return Some(i + DIFF_CHUNK);
+        }
         if std::is_x86_feature_detected!("avx2") {
             // SAFETY: the runtime check establishes AVX2, and the slices are equally sized.
-            return unsafe { difference_avx2(&a[DIFF_CHUNK..len], &b[DIFF_CHUNK..len], false) }
-                .map(|i| i + DIFF_CHUNK);
+            return unsafe { difference_avx2::<false>(&a[EDGE..len], &b[EDGE..len]) }
+                .map(|i| i + EDGE);
         }
     }
     first_difference_portable(&a[..len], &b[..len])
 }
 
 /// Where `a` and `b` last differ within their common length.
+#[inline(always)]
 fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
     let len = a.len().min(b.len());
     #[cfg(target_arch = "x86_64")]
@@ -2364,14 +2370,20 @@ fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
         if a_edge != b_edge {
             return a_edge.iter().zip(b_edge).rposition(|(x, y)| x != y).map(|i| start + i);
         }
+        const EDGE: usize = 4 * DIFF_CHUNK;
+        let edge_start = len - EDGE;
+        if let Some(i) = last_difference_portable(&a[edge_start..start], &b[edge_start..start]) {
+            return Some(edge_start + i);
+        }
         if std::is_x86_feature_detected!("avx2") {
             // SAFETY: the runtime check establishes AVX2, and the slices are equally sized.
-            return unsafe { difference_avx2(&a[..start], &b[..start], true) };
+            return unsafe { difference_avx2::<true>(&a[..edge_start], &b[..edge_start]) };
         }
     }
     last_difference_portable(&a[..len], &b[..len])
 }
 
+#[inline(always)]
 fn first_difference_portable(a: &[u8], b: &[u8]) -> Option<usize> {
     let len = a.len().min(b.len());
     let (a_chunks, a_tail) = a[..len].as_chunks::<DIFF_CHUNK>();
@@ -2383,6 +2395,7 @@ fn first_difference_portable(a: &[u8], b: &[u8]) -> Option<usize> {
     a.iter().zip(b).position(|(x, y)| x != y).map(|i| offset + i)
 }
 
+#[inline(always)]
 fn last_difference_portable(a: &[u8], b: &[u8]) -> Option<usize> {
     let len = a.len().min(b.len());
     let (a_chunks, a_tail) = a[..len].as_chunks::<DIFF_CHUNK>();
@@ -2398,11 +2411,22 @@ fn last_difference_portable(a: &[u8], b: &[u8]) -> Option<usize> {
 /// `a` and `b` have equal lengths; the caller has checked AVX2 support.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn difference_avx2(a: &[u8], b: &[u8], reverse: bool) -> Option<usize> {
+unsafe fn difference_avx2<const REVERSE: bool>(a: &[u8], b: &[u8]) -> Option<usize> {
     use std::arch::x86_64::{_mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
-    let mut offset = if reverse { a.len() } else { 0 };
-    while if reverse { offset >= DIFF_CHUNK } else { a.len() - offset >= DIFF_CHUNK } {
-        if reverse { offset -= DIFF_CHUNK; }
+
+    let mut offset = if REVERSE {
+        a.len()
+    } else {
+        0
+    };
+    while if REVERSE {
+        offset >= DIFF_CHUNK
+    } else {
+        a.len() - offset >= DIFF_CHUNK
+    } {
+        if REVERSE {
+            offset -= DIFF_CHUNK;
+        }
         // SAFETY: each load is fully inside both equal-length slices, including unaligned addresses.
         let mask = unsafe {
             let x = _mm256_loadu_si256(a.as_ptr().add(offset).cast());
@@ -2410,17 +2434,24 @@ unsafe fn difference_avx2(a: &[u8], b: &[u8], reverse: bool) -> Option<usize> {
             !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(x, y)) as u32)
         };
         if mask != 0 {
-            let i = if reverse { 31 - mask.leading_zeros() } else { mask.trailing_zeros() };
+            let i = if REVERSE {
+                31 - mask.leading_zeros()
+            } else {
+                mask.trailing_zeros()
+            };
             return Some(offset + i as usize);
         }
-        if !reverse { offset += DIFF_CHUNK; }
+        if !REVERSE {
+            offset += DIFF_CHUNK;
+        }
     }
-    if reverse {
+    if REVERSE {
         last_difference_portable(&a[..offset], &b[..offset])
     } else {
         first_difference_portable(&a[offset..], &b[offset..]).map(|i| offset + i)
     }
 }
+
 #[cfg(test)]
 mod difference_tests {
     use super::{first_difference, last_difference};
@@ -2456,12 +2487,16 @@ mod difference_tests {
             let mut b = a.to_vec();
             assert_eq!(first_difference(a, &b), None, "len={len}");
             assert_eq!(last_difference(a, &b), None, "len={len}");
-            let points = [0, 1, 31, 32, 33, 1023, 1024, 1025, 1055, 1056, 1057,
+            let points = [0, 1, 31, 32, 33, 63, 64, 65, 95, 96, 97, 127, 128, 129, 1023, 1024, 1025, 1055, 1056, 1057,
                 len.saturating_sub(1057), len.saturating_sub(1056),
                 len.saturating_sub(1025), len.saturating_sub(1024),
-                len.saturating_sub(33), len.saturating_sub(32), len - 1];
+                len.saturating_sub(129), len.saturating_sub(128), len.saturating_sub(127),
+                len.saturating_sub(97), len.saturating_sub(96), len.saturating_sub(65),
+                len.saturating_sub(64), len.saturating_sub(33), len.saturating_sub(32), len - 1];
             for &at in &points {
-                if at >= len { continue; }
+                if at >= len {
+                    continue;
+                }
                 b[at] ^= 0x80;
                 assert_eq!(first_difference(a, &b), Some(at), "len={len} at={at}");
                 assert_eq!(last_difference(a, &b), Some(at), "len={len} at={at}");
