@@ -2319,23 +2319,49 @@ mod host {
 
     #[test]
     fn win32_translate_key_maps_unicode_and_modifiers() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::MapVirtualKeyExW;
+
+        // Use the test thread's layout and Windows' direct translation as the oracle.
         // SAFETY: thread 0 returns the current thread's active keyboard layout.
         let hkl = unsafe { GetKeyboardLayout(0) };
-        let scan_a = unsafe { MapVirtualKeyW(u32::from(b'A'), MAPVK_VK_TO_VSC_EX) };
+        let scan_f1 = unsafe { MapVirtualKeyExW(0x70, MAPVK_VK_TO_VSC_EX, hkl) };
+        assert_eq!(translate_key(0x70, scan_f1, &[0; 256], hkl), (0, false));
+        let direct = |vk: u8, scan: u32, state: &[u8; 256]| {
+            let mut out = [0u16; 2];
+            // SAFETY: valid state, output buffer, scan code and current HKL.
+            let ret = unsafe {
+                ToUnicodeEx(
+                    u32::from(vk),
+                    scan & 0xff,
+                    state.as_ptr(),
+                    out.as_mut_ptr(),
+                    2,
+                    0x4,
+                    hkl,
+                )
+            };
+            if ret == 1 {
+                char::from_u32(u32::from(out[0]))
+                    .filter(|ch| !ch.is_control())
+                    .map(u32::from)
+            } else {
+                None
+            }
+        };
         let plain = [0u8; 256];
-        let (cp, dead) = translate_key(b'A', scan_a, &plain, hkl);
-        assert_eq!(cp, u32::from(b'a'));
-        assert!(!dead);
-
-        let mut shifted = [0u8; 256];
+        let mut shifted = plain;
         shifted[usize::from(VK_SHIFT)] = 0x80;
-        let (cp_shift, dead_shift) = translate_key(b'A', scan_a, &shifted, hkl);
-        assert_eq!(cp_shift, u32::from(b'A'));
-        assert!(!dead_shift);
-
-        // Non-character function key produces code point 0.
-        let scan_f1 = unsafe { MapVirtualKeyW(0x70, MAPVK_VK_TO_VSC_EX) };
-        assert_eq!(translate_key(0x70, scan_f1, &plain, hkl), (0, false));
+        for vk in (0x41u8..=0x5a).chain(0x30..=0x39).chain(0xba..=0xe2) {
+            let scan = unsafe { MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_VSC_EX, hkl) };
+            if let (Some(lower), Some(upper)) = (direct(vk, scan, &plain), direct(vk, scan, &shifted))
+                && lower != upper
+            {
+                assert_eq!(translate_key(vk, scan, &plain, hkl), (lower, false));
+                assert_eq!(translate_key(vk, scan, &shifted, hkl), (upper, false));
+                return;
+            }
+        }
+        panic!("active layout should have a printable shifted key");
     }
 
     #[test]

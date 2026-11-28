@@ -889,19 +889,24 @@ fn record_detile_subresources_inner(
     true
 }
 
+struct Scratch(Option<(u64, ID3D12Resource)>);
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for Scratch {}
+
 /// Legacy reusable device-local UAV scratch buffer retained for unit tests and
 /// direct-list callers that manage their own scratch lifecycle.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn shared_scratch(host: &Host, size: u64) -> Option<ID3D12Resource> {
-    struct Scratch(Option<(u64, ID3D12Resource)>);
-    // SAFETY: D3D12 resources are free-threaded.
-    unsafe impl Send for Scratch {}
     static SCRATCH: Mutex<Scratch> = Mutex::new(Scratch(None));
+    let mut slot = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+    scratch_in_slot(host, size, &mut slot)
+}
+
+fn scratch_in_slot(host: &Host, size: u64, slot: &mut Scratch) -> Option<ID3D12Resource> {
     const MAX_RETAINED: u64 = 32 << 20;
 
     let min_size = size.max(1 << 16);
     let class = min_size.checked_next_power_of_two().unwrap_or(min_size);
-    let mut slot = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((cap, buffer)) = slot.0.as_ref()
         && *cap >= class
     {
@@ -2736,13 +2741,11 @@ mod tests {
         .unwrap();
         assert!(layout.first_tail_mip < layout.desc.mips);
 
-        // Verify shared_scratch reuses buffers within the same power-of-two class
-        // and grows to a new buffer when exceeding the cached capacity.
-        let s1 = shared_scratch(host, 4096).unwrap();
-        // SAFETY: live D3D12 buffer.
-        let cap1 = unsafe { s1.GetDesc().Width };
-        let s2 = shared_scratch(host, cap1).unwrap();
-        let s3 = shared_scratch(host, cap1 + 1).unwrap();
+        // An isolated slot makes the initial capacity independent of other tests.
+        let mut slot = Scratch(None);
+        let s1 = scratch_in_slot(host, 4096, &mut slot).unwrap();
+        let s2 = scratch_in_slot(host, 65536, &mut slot).unwrap();
+        let s3 = scratch_in_slot(host, 131072, &mut slot).unwrap();
         assert_eq!(s1.as_raw(), s2.as_raw());
         assert_ne!(s1.as_raw(), s3.as_raw());
 

@@ -4,7 +4,7 @@
 //! on the host GPU and WARP.
 
 use super::host::{Stride, View};
-use super::waterfall_tests::run;
+use super::waterfall_tests::{run, run_with_table_strides};
 use super::{HostShader, lower, validator};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
@@ -175,6 +175,14 @@ fn sizes_of_a_volume_or_an_array_stay_untranslated() {
     assert!(build(&words, (8, 0)).is_err());
 }
 
+/// Runtime metadata: stride in the lower half, element count in the upper half.
+fn structured_metadata() -> Vec<u32> {
+    let mut metadata = vec![0; super::SLOT_STRIDES_COUNT as usize + 1];
+    metadata[0] = 16;
+    metadata[super::SLOT_STRIDES_COUNT as usize] = 3;
+    metadata
+}
+
 /// A water simulation step runs only while a structured buffer is bound:
 /// it tests the record count of a view it never reads.
 #[test]
@@ -191,7 +199,7 @@ fn the_record_count_of_a_structured_buffer_nothing_reads() {
         View::Texture(1, 1, &texel),
         View::RawUav(2),
     ];
-    for (label, got) in run(&shader, &views) {
+    for (label, got) in run_with_table_strides(&shader, &views, Some(&structured_metadata())) {
         assert_eq!(got[..2], [3, 0], "{label}");
     }
     // A stride of 4 or less may be a typed view's component count.
@@ -221,7 +229,7 @@ fn the_record_count_of_a_structured_buffer_read_by_index() {
         View::Texture(1, 1, &texel),
         View::RawUav(2),
     ];
-    for (label, got) in run(&shader, &views) {
+    for (label, got) in run_with_table_strides(&shader, &views, Some(&structured_metadata())) {
         assert_eq!(got[..2], [3, 77], "{label}");
     }
 }

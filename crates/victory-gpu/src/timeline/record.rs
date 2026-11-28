@@ -34,6 +34,59 @@ pub(super) enum Kind {
     /// Where a thread of the title's was: `a` the instruction, the stack
     /// what on its stack may be return addresses.
     Sample,
+    /// One plan's selection, or a plan skipped because the compares were unmapped.
+    /// `a` is the Direct fence and `b` the number of unique selected keys.
+    RelayPlan,
+    /// One companion count of a relay plan, with the same thread, start and fence.
+    RelayField,
+}
+
+pub(super) const RELAY_SELECT: &str = "relay plan selection";
+pub(super) const RELAY_NO_MAP: &str = "relay plan without map";
+
+/// A plan measured on the relay thread. Only an active recording makes one.
+pub(crate) struct RelayPlan {
+    fence: u64,
+    ranges: u64,
+    declared: u64,
+    when: (u64, u64),
+    selected: Option<(u64, u64)>,
+}
+
+impl RelayPlan {
+    pub(crate) fn start(fence: u64, pieces_per_range: impl Iterator<Item = u32>) -> Self {
+        let (ranges, declared) = pieces_per_range.fold((0, 0), |(ranges, declared), n| (ranges + 1, declared + u64::from(n)));
+        let start = ticks();
+        Self { fence, ranges, declared, when: (start, start), selected: None }
+    }
+
+    pub(crate) fn selected(&mut self, wanted: usize, unique: usize) {
+        self.when.1 = ticks();
+        self.selected = Some((wanted as u64, unique as u64));
+    }
+}
+
+/// Publish after gather. Keep all counters at full width in the existing event
+/// buffer. The writer puts them together after recording, off the relay thread.
+pub(crate) fn relay_plans(plans: &[RelayPlan], order: Option<(u64, u64)>) {
+    if !on() {
+        return;
+    }
+    for p in plans {
+        let at = (p.when.0, p.when.0);
+        put(Kind::RelayField, "ranges", at, p.fence, p.ranges, 0);
+        put(Kind::RelayField, "declared", at, p.fence, p.declared, 0);
+        let (name, unique) = if let Some((wanted, unique)) = p.selected {
+            put(Kind::RelayField, "wanted", at, p.fence, wanted, 0);
+            (RELAY_SELECT, unique)
+        } else {
+            (RELAY_NO_MAP, 0)
+        };
+        put(Kind::RelayPlan, name, p.when, p.fence, unique, 0);
+    }
+    if let Some(times) = order {
+        put(Kind::Span, "relay order and remap", times, 0, 0, 0);
+    }
 }
 
 /// The `b` of a wait for the card's copy queue.
@@ -71,7 +124,7 @@ static STACK: AtomicPtr<[usize; DEPTH]> = AtomicPtr::new(std::ptr::null_mut());
 static NEXT_STACK: AtomicUsize = AtomicUsize::new(0);
 
 /// [`ticks`] per second.
-pub(super) fn frequency() -> u64 {
+pub(crate) fn frequency() -> u64 {
     static TICKS: OnceLock<u64> = OnceLock::new();
     *TICKS.get_or_init(|| {
         let mut ticks = 0;
@@ -600,7 +653,7 @@ pub(super) fn begin() {
 pub(super) struct Data {
     pub(super) events: Vec<Event>,
     pub(super) stacks: Vec<[usize; DEPTH]>,
-    /// Events there was no room for.
+    /// Reserved events that could not be recovered, including a full buffer.
     pub(super) lost: usize,
 }
 
@@ -628,10 +681,11 @@ pub(super) fn end() -> Data {
     // SAFETY: that many were given out; each was written before the event
     // that names it.
     let stacks = unsafe { std::slice::from_raw_parts(STACK.load(Ordering::Acquire), count) }.to_vec();
+    let lost = taken.saturating_sub(events.len());
     Data {
         events,
         stacks,
-        lost: taken.saturating_sub(EVENTS),
+        lost,
     }
 }
 

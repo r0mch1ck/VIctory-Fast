@@ -51,6 +51,7 @@ const STAGING_KEPT: usize = 2;
 
 /// How many empty blocks per texture class are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
+static STAGING_SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
 /// Selects the texture pool size class (`0` = Small, `1` = Medium, `2` = Large).
 #[inline]
@@ -68,15 +69,13 @@ fn texture_class(size: u64) -> u8 {
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
-    let pressure = crate::residency::pressured();
-    let limit = spares(memory, crate::host::keep_freed() && !pressure);
-    SPARES.store(limit, Ordering::Relaxed);
+    let (texture_limit, staging_limit) = pool_limits(
+        memory, crate::host::keep_freed(), crate::residency::pressured(),
+        crate::residency::limited_host_ram(), crate::residency::critical_commit(),
+    );
+    SPARES.store(texture_limit, Ordering::Relaxed);
+    STAGING_SPARES.store(staging_limit, Ordering::Relaxed);
     let finished = crate::host::submissions().1;
-    let texture_limit = if crate::residency::limited_host_ram() {
-        limit.min(SPARE)
-    } else {
-        limit
-    };
     let mut dropped_heaps: Vec<ID3D12Heap> = Vec::new();
     for class_pool in &TEXTURES {
         if let Ok(mut pool) = class_pool.try_lock() {
@@ -86,16 +85,8 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     if !dropped_heaps.is_empty() {
         crate::host::retire_com_async(dropped_heaps);
     }
-
     let mut dropped_uploads: Vec<Upload> = Vec::new();
     if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = if crate::residency::critical_commit() {
-            0
-        } else if pressure {
-            1
-        } else {
-            limit.min(STAGING_KEPT)
-        };
         pool.reclaim(finished, staging_limit, true, &mut dropped_uploads);
     }
     if !dropped_uploads.is_empty() {
@@ -103,6 +94,12 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     }
 }
 
+fn pool_limits(memory: Option<[u64; 4]>, keep: bool, pressure: bool, limited_ram: bool, critical: bool) -> (usize, usize) {
+    let limit = spares(memory, keep && !pressure);
+    let texture = if limited_ram { limit.min(SPARE) } else { limit };
+    let staging = if critical { 0 } else if pressure { 1 } else { limit.min(STAGING_KEPT) };
+    (texture, staging)
+}
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
         Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
@@ -172,10 +169,15 @@ impl Ranges {
 
     /// The lowest place for `len` bytes at a multiple of `align`.
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
+        self.take_counted(len, align, 0).map(|(at, _)| at)
+    }
+
+    fn take_counted(&mut self, len: u64, align: u64, block_size: u64) -> Option<(u64, bool)> {
         let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
             let at = start.next_multiple_of(align);
             (at + len <= start + size).then_some((start, size, at))
         })?;
+        let was_whole = start == 0 && size == block_size;
         self.0.remove(&start);
         if at > start {
             self.0.insert(start, at - start);
@@ -183,7 +185,7 @@ impl Ranges {
         if at + len < start + size {
             self.0.insert(at + len, start + size - at - len);
         }
-        Some(at)
+        Some((at, was_whole))
     }
 
     fn give(&mut self, mut start: u64, mut len: u64) {
@@ -244,10 +246,11 @@ struct Pool<B> {
     spare: usize,
     most: usize,
     retry_growth_at: u64,
+    limit: &'static AtomicUsize,
 }
 
 impl<B: Clone> Pool<B> {
-    const fn new(block_size: u64, class: u8, most: usize, empty_bytes: Option<&'static AtomicU64>) -> Pool<B> {
+    const fn new(block_size: u64, class: u8, most: usize, empty_bytes: Option<&'static AtomicU64>, limit: &'static AtomicUsize) -> Pool<B> {
         Pool {
             block_size,
             class,
@@ -258,6 +261,7 @@ impl<B: Clone> Pool<B> {
             spare: 0,
             most,
             retry_growth_at: 0,
+            limit,
         }
     }
 
@@ -309,14 +313,13 @@ impl<B: Clone> Pool<B> {
         if len == 0 || len > max_piece {
             return None;
         }
-        self.reclaim(ripe.finished, SPARES.load(Ordering::Relaxed), false, dropped);
+        self.reclaim(ripe.finished, self.limit.load(Ordering::Relaxed), false, dropped);
         let mut found = None;
         for (i, block) in self.blocks.iter_mut().enumerate() {
             if let Some(block) = block
                 && ripe.is(block)
             {
-                let was_whole = block.free.whole(self.block_size);
-                if let Some(start) = block.free.take(len, align) {
+                if let Some((start, was_whole)) = block.free.take_counted(len, align, self.block_size) {
                     if was_whole {
                         self.sub_empty();
                     }
@@ -328,12 +331,14 @@ impl<B: Clone> Pool<B> {
         if found.is_none() && ripe.ahead > 0 {
             // The one that has been there the longest.
             let mut unripe: Vec<(u64, usize)> =
-                self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
+                self.blocks.iter().enumerate().filter_map(|(i, b)| {
+                    let block = b.as_ref()?;
+                    (!ripe.is(block)).then_some((block.made, i))
+                }).collect();
             unripe.sort_unstable();
             for (_, i) in unripe {
                 if let Some(block) = self.blocks[i].as_mut() {
-                    let was_whole = block.free.whole(self.block_size);
-                    if let Some(start) = block.free.take(len, align) {
+                    if let Some((start, was_whole)) = block.free.take_counted(len, align, self.block_size) {
                         if was_whole {
                             self.sub_empty();
                         }
@@ -474,11 +479,11 @@ unsafe impl Send for Upload {}
 static EMPTY_TEXTURE_BYTES: AtomicU64 = AtomicU64::new(0);
 
 static TEXTURES: [Mutex<Pool<ID3D12Heap>>; 3] = [
-    Mutex::new(Pool::new(TEXTURE_BLOCKS[0], 0, SPARE_KEPT, Some(&EMPTY_TEXTURE_BYTES))),
-    Mutex::new(Pool::new(TEXTURE_BLOCKS[1], 1, SPARE_KEPT, Some(&EMPTY_TEXTURE_BYTES))),
-    Mutex::new(Pool::new(TEXTURE_BLOCKS[2], 2, SPARE_KEPT, Some(&EMPTY_TEXTURE_BYTES))),
+    Mutex::new(Pool::new(TEXTURE_BLOCKS[0], 0, SPARE_KEPT, Some(&EMPTY_TEXTURE_BYTES), &SPARES)),
+    Mutex::new(Pool::new(TEXTURE_BLOCKS[1], 1, SPARE_KEPT, Some(&EMPTY_TEXTURE_BYTES), &SPARES)),
+    Mutex::new(Pool::new(TEXTURE_BLOCKS[2], 2, SPARE_KEPT, Some(&EMPTY_TEXTURE_BYTES), &SPARES)),
 ];
-static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_BLOCK, 0, STAGING_KEPT, None));
+static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_BLOCK, 0, STAGING_KEPT, None, &STAGING_SPARES));
 
 #[inline]
 fn texture_pool(class: u8) -> &'static Mutex<Pool<ID3D12Heap>> {
@@ -842,53 +847,51 @@ mod tests {
         assert_eq!(SPARE_KEPT, 4);
     }
 
-    /// What the pool's letting go of a block relies on: a texture placed in
-    /// a heap holds a reference to it (the heap lives while the texture does,
-    /// whatever the pool drops).
+    /// A live placed resource keeps its allocation occupied and its heap retained.
     #[test]
-    fn a_placed_texture_holds_its_heap() {
+    fn a_live_placed_texture_keeps_its_pool_heap() {
         let Some(host) = crate::host::host() else { return };
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: 1 << 20,
-            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Alignment: 0,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
-        };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        unsafe { host.device.CreateHeap(&desc, &mut heap) }.unwrap();
-        let heap = heap.unwrap();
-        let before = crate::host::references(&heap);
-        let texture_desc = D3D12_RESOURCE_DESC {
+        static NO_SPARES: AtomicUsize = AtomicUsize::new(0);
+        let block_size = TEXTURE_BLOCKS[1];
+        let mut pool = Pool::new(block_size, 1, SPARE, None, &NO_SPARES);
+        let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: 256,
-            Height: 256,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
+            Width: 256, Height: 256, DepthOrArraySize: 1, MipLevels: 1,
             Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
             SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             ..Default::default()
         };
+        // SAFETY: a valid resource description and device.
+        let info = unsafe { host.device.GetResourceAllocationInfo(0, &[desc]) };
+        let mut dropped = Vec::new();
+        let (piece, heap, _) = pool.take(info.SizeInBytes, info.Alignment.max(1), 0, 0, &mut dropped, || {
+            let heap_desc = D3D12_HEAP_DESC {
+                SizeInBytes: block_size,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Alignment: 0, Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: a valid heap description and device.
+            unsafe { host.device.CreateHeap(&heap_desc, &mut heap) }.unwrap();
+            heap
+        }).unwrap();
         let mut made: Option<ID3D12Resource> = None;
-        // SAFETY: a live heap, a valid description.
-        unsafe {
-            host.device.CreatePlacedResource(
-                &heap,
-                0,
-                &texture_desc,
-                D3D12_RESOURCE_STATE_COMMON,
-                None,
-                &mut made,
-            )
-        }
-        .unwrap();
+        // SAFETY: the pool retains the heap and the piece is exclusively allocated.
+        unsafe { host.device.CreatePlacedResource(&heap, piece.start, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) }.unwrap();
         let made = made.unwrap();
-        let held = crate::host::references(&heap);
-        assert!(held > before, "a placed texture holds no reference to its heap");
+        drop(heap);
+        pool.reclaim(0, 0, true, &mut dropped);
+        assert!(pool.blocks[piece.block].is_some(), "a live piece lost its heap");
+        assert!(dropped.is_empty());
+        // SAFETY: the resource remains live through this query.
+        assert_eq!(unsafe { made.GetDesc() }.Width, desc.Width);
         drop(made);
-        assert_eq!(crate::host::references(&heap), before);
+        pool.give(piece, 1);
+        pool.reclaim(0, 0, true, &mut dropped);
+        assert_eq!(pool.blocks(), 1);
+        pool.reclaim(1, 0, true, &mut dropped);
+        assert_eq!(pool.blocks(), 0);
     }
-
     #[test]
     fn ranges_are_cut_aligned_and_join_again() {
         let mut r = Ranges::new(1024);
@@ -912,8 +915,54 @@ mod tests {
     }
 
     #[test]
+    fn texture_and_staging_limits_follow_memory_policy() {
+        let generous = Some([100, 10, 0, 0]);
+        assert_eq!(pool_limits(generous, true, false, true, false), (2, 2));
+        assert_eq!(pool_limits(generous, true, false, false, false), (4, 2));
+        assert_eq!(pool_limits(generous, true, true, true, false), (2, 1));
+        assert_eq!(pool_limits(generous, true, true, true, true), (2, 0));
+        assert_eq!(pool_limits(None, true, false, true, false), (2, 2));
+    }
+
+    #[test]
+    fn fallback_selects_oldest_fitting_unripe_block_with_stable_ties() {
+        let size = TEXTURE_BLOCKS[0];
+        let mut pool = Pool::new(size, 0, SPARE_KEPT, None, &SPARES);
+        for (memory, made) in [(10, 0), (11, 5), (20, 9), (21, 7), (22, 7)] {
+            pool.add(memory, made);
+        }
+        for block in &mut pool.blocks[..2] {
+            assert_eq!(block.as_mut().unwrap().free.take(size, 1), Some(0));
+        }
+        let ripe = Ripe { started: 10, finished: 5, ahead: 1 };
+        let mut dropped = Vec::new();
+        let (piece, memory, _) = pool.take_ripe(4096, 1, 0, ripe, &mut dropped, || panic!("unexpected growth")).unwrap();
+        assert_eq!((piece.block, piece.start, memory), (3, 0, 21));
+    }
+    #[test]
+    fn limited_reserve_remains_stable_after_sweep() {
+        static LIMIT: AtomicUsize = AtomicUsize::new(2);
+        let size = TEXTURE_BLOCKS[0];
+        let (limit, _) = pool_limits(Some([100, 10, 0, 0]), true, false, true, false);
+        let mut pool = Pool::new(size, 0, SPARE_KEPT, None, &LIMIT);
+        let mut dropped = Vec::new();
+        pool.take(size / 64, 1, 0, 0, &mut dropped, || Some(0)).unwrap();
+        for _ in 0..limit { pool.add(0, 0); }
+        pool.reclaim(0, limit, true, &mut dropped);
+        let calls = std::cell::Cell::new(0);
+        let ripe = Ripe { started: 0, finished: 0, ahead: 12.min(limit) };
+        for _ in 0..4 {
+            pool.take_ripe(size / 64, 1, 0, ripe, &mut dropped, || {
+                calls.set(calls.get() + 1);
+                Some(0)
+            }).unwrap();
+        }
+        assert_eq!(calls.get(), 0);
+        assert_eq!(pool.blocks(), 3);
+    }
+    #[test]
     fn a_failed_block_is_not_retried_for_each_small_upload() {
-        let mut pool: Pool<u32> = Pool::new(STAGING_BLOCK, 0, 2, None);
+        let mut pool: Pool<u32> = Pool::new(STAGING_BLOCK, 0, 2, None, &STAGING_SPARES);
         let mut dropped = Vec::new();
         let calls = std::cell::Cell::new(0);
         let refuse = || { calls.set(calls.get() + 1); None };
@@ -929,7 +978,7 @@ mod tests {
         static EMPTY_TEST: AtomicU64 = AtomicU64::new(0);
         EMPTY_TEST.store(0, Ordering::Relaxed);
         let block = 8 << 20;
-        let mut pool: Pool<u32> = Pool::new(block, 0, 4, Some(&EMPTY_TEST));
+        let mut pool: Pool<u32> = Pool::new(block, 0, 4, Some(&EMPTY_TEST), &SPARES);
         let mut dropped = Vec::new();
         let (p1, _, _) = pool.take(1 << 20, 4096, 0, 0, &mut dropped, || Some(1)).unwrap();
         // Partially occupied block: 7 MiB hole does NOT count as empty_block_bytes.
@@ -959,7 +1008,7 @@ mod tests {
     #[test]
     fn budget_tick_reclaims_idle_blocks_by_submission_fence() {
         let block = STAGING_BLOCK;
-        let mut pool = Pool::new(block, 0, STAGING_KEPT, None);
+        let mut pool = Pool::new(block, 0, STAGING_KEPT, None, &STAGING_SPARES);
         let mut dropped = Vec::new();
         let (held, _, _) = pool.take(block / 2, 1, 0, 0, &mut dropped, || Some(1)).unwrap();
         let (resting, _, _) = pool.take(block / 2, 1, 0, 0, &mut dropped, || Some(2)).unwrap();
@@ -986,7 +1035,7 @@ mod tests {
     #[test]
     fn pieces_never_overlap_and_wait_for_submission_fence() {
         let block = 16 << 20;
-        let mut pool: Pool<u32> = Pool::new(block, 1, SPARE, None);
+        let mut pool: Pool<u32> = Pool::new(block, 1, SPARE, None, &SPARES);
         let mut dropped = Vec::new();
         let made = std::cell::Cell::new(0);
         let make = || {
@@ -1018,14 +1067,14 @@ mod tests {
         assert_eq!(pool.blocks(), blocks.min(SPARE));
         // Too big for a block, and a block that cannot be made.
         assert!(pool.take(block, 65536, 30, 20, &mut dropped, make).is_none());
-        let mut none: Pool<u32> = Pool::new(block, 1, SPARE, None);
+        let mut none: Pool<u32> = Pool::new(block, 1, SPARE, None, &SPARES);
         assert!(none.take(65536, 65536, 0, 0, &mut dropped, || None).is_none());
     }
 
     #[test]
     fn pieces_come_from_blocks_older_than_the_lists_that_run() {
         let block = 32 << 20;
-        let mut pool: Pool<u64> = Pool::new(block, 2, SPARE_KEPT, None);
+        let mut pool: Pool<u64> = Pool::new(block, 2, SPARE_KEPT, None, &SPARES);
         let mut dropped = Vec::new();
         let made = std::cell::Cell::new(0);
         let make = || {

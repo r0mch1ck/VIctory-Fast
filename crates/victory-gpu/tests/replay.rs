@@ -81,14 +81,21 @@ float4 ps(V v) : SV_Target {
 }
 "#;
 
-/// Compiles with the Windows SDK's dxc, if there is one.
+/// Compiles with the dxc beside VICTORY_DXIL or the Windows SDK's dxc.
 fn dxc(source: &str, entry: &str, target: &str) -> Option<Vec<u8>> {
-    let kits = std::fs::read_dir("C:/Program Files (x86)/Windows Kits/10/bin").ok()?;
-    let exe = kits
-        .flatten()
-        .map(|e| e.path().join("x64/dxc.exe"))
-        .filter(|p| p.exists())
-        .max()?;
+    let adjacent = std::env::var_os("VICTORY_DXIL")
+        .map(std::path::PathBuf::from)
+        .map(|p| p.with_file_name("dxc.exe"))
+        .filter(|p| p.is_file());
+    let exe = adjacent.or_else(|| {
+        std::fs::read_dir("C:/Program Files (x86)/Windows Kits/10/bin")
+            .ok()?
+            .flatten()
+            .map(|e| e.path().join("x64/dxc.exe"))
+            .filter(|p| p.is_file())
+            .max()
+    })?;
+    eprintln!("mesh dxc: {}", exe.display());
     let dir = tempfile::tempdir().ok()?;
     let (from, to) = (dir.path().join("a.hlsl"), dir.path().join("a.dxil"));
     std::fs::write(&from, source).ok()?;
@@ -1647,20 +1654,33 @@ fn a_frame_is_recorded_and_replayed() {
     // With it: armed at the first present, the fourth frame is captured (a
     // frame whose lists are all recorded comes first).
     assert!(!record::on());
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, temp_guard) = if let Some(parent) = std::env::var_os("VICTORY_TEST_CAPTURE_DIR") {
+        let parent = std::path::PathBuf::from(parent);
+        assert!(
+            parent.is_dir(),
+            "VICTORY_TEST_CAPTURE_DIR must be an existing directory"
+        );
+        (tempfile::tempdir_in(parent).unwrap().keep(), None)
+    } else {
+        let temp = tempfile::tempdir().unwrap();
+        (temp.path().to_owned(), Some(temp))
+    };
     let settings = Settings {
-        folder: dir.path().to_owned(),
+        folder: dir.clone(),
         at: At::Frame(1),
         frames: 1,
         always: false,
     };
     let folder = record::start(settings, &device).unwrap();
+    if temp_guard.is_none() {
+        eprintln!("VICTORY_TEST_CAPTURE: {}", folder.display());
+    }
     assert!(record::on());
     assert_ne!(table_of(&device), own, "the device is hooked");
     assert!(
         record::start(
             Settings {
-                folder: dir.path().to_owned(),
+                folder: dir.clone(),
                 at: At::Trigger,
                 frames: 1,
                 always: false
@@ -1711,7 +1731,7 @@ fn a_frame_is_recorded_and_replayed() {
         loops: 3,
         ..Default::default()
     };
-    let mut player = Player::load(dir.path(), &plain).unwrap();
+    let mut player = Player::load(&dir, &plain).unwrap();
     check(&mut player, &plain, &expected, "unchanged");
     let detailed = Options {
         detailed: true,
@@ -1819,7 +1839,7 @@ fn a_frame_is_recorded_and_replayed() {
             buffers,
             ..plain.clone()
         };
-        let mut player = Player::load(dir.path(), &o).unwrap();
+        let mut player = Player::load(&dir, &o).unwrap();
         check(&mut player, &o, &expected, &format!("buffers {buffers:?}"));
     }
     let o = Options {
@@ -1828,7 +1848,7 @@ fn a_frame_is_recorded_and_replayed() {
         loops: 2,
         ..Default::default()
     };
-    let both = play::replay(dir.path(), &o).unwrap();
+    let both = play::replay(&dir, &o).unwrap();
     assert_eq!(both.len(), 2);
     assert!(both.iter().all(|(_, r)| r.picture.unwrap().1));
     assert!(folder.join("replay.png").exists() && folder.join("replay-unchanged.png").exists());

@@ -487,20 +487,26 @@ const GPU_ONLY_MODE2_CONSECUTIVE: u16 = 8;
 /// so Mode-1 pure-GPU buffers can promote cleanly once steady-state begins (`ARCH-05`).
 const GPU_ONLY_BOOT_GRACE_FRAME: u64 = 600;
 
-/// `VICTORY_GPU_ONLY_COPYBACK`: `2` (default ON: piece-level Mode-2 with per-run
-/// `PAGE_NOACCESS` hardware tripwires on `>= 256 KiB` runs of `>= min_mb` card
-/// buffers); `1` legacy whole-buffer Mode-1; `0` disables.
+/// `VICTORY_GPU_ONLY_COPYBACK`: `0` (default) keeps normal copyback;
+/// explicit `1` promotes `>= min_mb` card buffers with 0 CPU uploads during
+/// warmup, and explicit `2` also promotes buffers whose CPU-uploaded and
+/// GPU-fetched 64 KiB pieces are disjoint.
+fn gpu_only_mode_choice(value: Option<&str>, upcheck: bool) -> u8 {
+    if upcheck {
+        return 0;
+    }
+    match value.map(str::trim) {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    }
+}
+
 pub(crate) fn gpu_only_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
-        if crate::host::upcheck::on() {
-            return 0;
-        }
-        match std::env::var("VICTORY_GPU_ONLY_COPYBACK").as_deref().map(str::trim) {
-            Ok("0") => 0,
-            Ok("1") => 1,
-            _ => 2,
-        }
+        let value = std::env::var("VICTORY_GPU_ONLY_COPYBACK").ok();
+        gpu_only_mode_choice(value.as_deref(), crate::host::upcheck::on())
     })
 }
 
@@ -993,9 +999,9 @@ impl GpuOnlyTracker {
     }
 
     /// Records CPU-uploaded piece indices `[first_piece, last_piece)` at `frame`.
-    /// Returns `true` if the buffer should be sticky-demoted. During boot frames
-    /// (`frame < GPU_ONLY_BOOT_GRACE_FRAME`), unpromoted observation resets do not
-    /// burn `GPU_ONLY_MAX_RESETS` so steady-state Mode-1 promotion still succeeds (`ARCH-05`).
+    /// Returns `true` if the buffer should be sticky-demoted. Mode 1 restarts
+    /// observation on every upload until promotion. Mode 2 applies a boot grace
+    /// period to uploads that overlap previously fetched pieces.
     fn note_upload_at(
         &mut self,
         mode: u8,
@@ -2311,8 +2317,22 @@ mod card_tests {
     }
 
     #[test]
+    fn gpu_only_copyback_requires_explicit_mode_and_upcheck_disables_it() {
+        use super::gpu_only_mode_choice;
+        assert_eq!(gpu_only_mode_choice(None, false), 0);
+        for value in ["0", "", "3", "garbage"] {
+            assert_eq!(gpu_only_mode_choice(Some(value), false), 0);
+        }
+        assert_eq!(gpu_only_mode_choice(Some(" 1 "), false), 1);
+        assert_eq!(gpu_only_mode_choice(Some("2"), false), 2);
+        for value in [None, Some("0"), Some("1"), Some("2")] {
+            assert_eq!(gpu_only_mode_choice(value, true), 0);
+        }
+    }
+
+    #[test]
     fn gpu_only_tracker_mode1_promotes_after_warmup_and_demotes_on_upload() {
-        use super::{GPU_ONLY_MAX_RESETS, GPU_ONLY_MIN_FETCHED_PIECES, GPU_ONLY_WARMUP_FRAMES, GpuOnlyTracker};
+        use super::{GPU_ONLY_MIN_FETCHED_PIECES, GPU_ONLY_WARMUP_FRAMES, GpuOnlyTracker};
         let mut t = GpuOnlyTracker::default();
         // Initial boot upload resets warmup so the 60-frame window begins on the first post-boot fetch.
         assert!(!t.note_upload(1, false, 0, 16));
@@ -2325,10 +2345,21 @@ mod card_tests {
         assert_eq!(t.note_fetched(1, 2 + GPU_ONLY_WARMUP_FRAMES, &[0]), (true, false));
         // Any post-promotion CPU upload triggers immediate demotion.
         assert!(t.note_upload(1, true, 5, 6));
+        // Arbitrarily many uploads during observation reset the window, even after boot.
+        let mut noisy = GpuOnlyTracker::default();
+        for frame in 6000..6020 {
+            assert_eq!(noisy.note_fetched(1, frame, &[0]), (false, false));
+            assert!(!noisy.note_upload_at(1, false, frame, 0, 1));
+        }
+        let pieces: Vec<usize> = (0..GPU_ONLY_MIN_FETCHED_PIECES as usize).collect();
+        assert_eq!(noisy.note_fetched(1, 6100, &pieces), (false, false));
+        assert_eq!(noisy.note_fetched(1, 6100 + GPU_ONLY_WARMUP_FRAMES - 1, &[0]), (false, false));
+        assert_eq!(noisy.note_fetched(1, 6100 + GPU_ONLY_WARMUP_FRAMES, &[0]), (true, false));
+
         // Repeated unpromoted uploads in Mode 1 restart observation without sticky-banning,
         // allowing promotion once steady-state warmup completes with zero uploads.
         let mut noisy = GpuOnlyTracker::default();
-        for _ in 0..=GPU_ONLY_MAX_RESETS {
+        for _ in 0..=super::GPU_ONLY_MAX_RESETS {
             assert!(!noisy.note_upload(1, false, 0, 1));
         }
         assert_eq!(noisy.note_fetched(1, 100, &(0..GPU_ONLY_MIN_FETCHED_PIECES as usize).collect::<Vec<_>>()), (false, false));
@@ -2563,23 +2594,29 @@ fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
 fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     skip.sort_unstable();
     let mut out = Vec::new();
+    visit_outside(from, to, &skip, |a, b| out.push((a, b)));
+    out
+}
+
+/// Visits the gaps within one piece. Callers with several pieces can sort
+/// their common exclusion list once and reuse it for each piece.
+fn visit_outside(from: usize, to: usize, sorted_skip: &[(usize, usize)], mut visit: impl FnMut(usize, usize)) {
     let mut at = from;
-    for (a, b) in skip {
-        if b <= at {
-            continue;
-        }
+    for &(a, b) in sorted_skip {
         if a >= to {
             break;
         }
+        if b <= at {
+            continue;
+        }
         if a > at {
-            out.push((at, a));
+            visit(at, a);
         }
         at = at.max(b);
     }
     if at < to {
-        out.push((at, to));
+        visit(at, to);
     }
-    out
 }
 
 #[cfg(test)]
@@ -2649,6 +2686,23 @@ mod relay_tests {
         assert_eq!(outside(10, 50, vec![(0, 10), (50, 60)]), vec![(10, 50)]);
         assert_eq!(outside(10, 50, vec![(30, 35), (0, 12), (34, 40), (48, 99)]), vec![(12, 30), (40, 48)]);
         assert_eq!(outside(10, 50, vec![(0, 99)]), vec![]);
+    }
+
+    #[test]
+    fn landing_reuses_exclusions_across_pieces_in_any_order() {
+        let mut skip = [(12, 20), (8, 13), (37, 40), (43, 53), (31, 31)];
+        skip.sort_unstable();
+        let mut out = Vec::new();
+        for (lo, hi, expected) in [
+            (34, 45, &[(0, 3), (6, 9)][..]),
+            (4, 23, &[(0, 4), (16, 19)][..]),
+            (10, 19, &[][..]),
+            (22, 34, &[(0, 9), (9, 12)][..]),
+        ] {
+            out.clear();
+            super::visit_outside(lo, hi, &skip, |a, b| out.push((a - lo, b - lo)));
+            assert_eq!(out.as_slice(), expected);
+        }
     }
 
     /// A model of a copy in the PC's memory under the relay: the card
@@ -2863,12 +2917,62 @@ const NOT_WATCHED: u8 = 2;
 /// Watched, not by the kernel but by the guards, when last asked about.
 const GUARDED: u8 = 3;
 
-// Fixed-size equality compiles to two SIMD comparisons on Windows x64.
-// Only the first or last unequal chunk needs a byte-wise search.
+// Fixed-size comparisons keep the common short and edge-difference paths cheap.
 const DIFF_CHUNK: usize = 32;
+#[cfg(target_arch = "x86_64")]
+const AVX2_MIN_LEN: usize = 2048;
 
 /// Where `a` and `b` first differ within their common length.
+#[inline(always)]
 fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
+    let len = a.len().min(b.len());
+    #[cfg(target_arch = "x86_64")]
+    if len >= AVX2_MIN_LEN {
+        let (a_edge, _) = a[..len].as_chunks::<DIFF_CHUNK>();
+        let (b_edge, _) = b[..len].as_chunks::<DIFF_CHUNK>();
+        if a_edge[0] != b_edge[0] {
+            return a_edge[0].iter().zip(&b_edge[0]).position(|(x, y)| x != y);
+        }
+        const EDGE: usize = 4 * DIFF_CHUNK;
+        if let Some(i) = first_difference_portable(&a[DIFF_CHUNK..EDGE], &b[DIFF_CHUNK..EDGE]) {
+            return Some(i + DIFF_CHUNK);
+        }
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: the runtime check establishes AVX2, and the slices are equally sized.
+            return unsafe { difference_avx2::<false>(&a[EDGE..len], &b[EDGE..len]) }
+                .map(|i| i + EDGE);
+        }
+    }
+    first_difference_portable(&a[..len], &b[..len])
+}
+
+/// Where `a` and `b` last differ within their common length.
+#[inline(always)]
+fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
+    let len = a.len().min(b.len());
+    #[cfg(target_arch = "x86_64")]
+    if len >= AVX2_MIN_LEN {
+        let start = len - DIFF_CHUNK;
+        let a_edge = a[start..len].first_chunk::<DIFF_CHUNK>().unwrap();
+        let b_edge = b[start..len].first_chunk::<DIFF_CHUNK>().unwrap();
+        if a_edge != b_edge {
+            return a_edge.iter().zip(b_edge).rposition(|(x, y)| x != y).map(|i| start + i);
+        }
+        const EDGE: usize = 4 * DIFF_CHUNK;
+        let edge_start = len - EDGE;
+        if let Some(i) = last_difference_portable(&a[edge_start..start], &b[edge_start..start]) {
+            return Some(edge_start + i);
+        }
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: the runtime check establishes AVX2, and the slices are equally sized.
+            return unsafe { difference_avx2::<true>(&a[..edge_start], &b[..edge_start]) };
+        }
+    }
+    last_difference_portable(&a[..len], &b[..len])
+}
+
+#[inline(always)]
+fn first_difference_portable(a: &[u8], b: &[u8]) -> Option<usize> {
     let len = a.len().min(b.len());
     let (a_chunks, a_tail) = a[..len].as_chunks::<DIFF_CHUNK>();
     let (b_chunks, b_tail) = b[..len].as_chunks::<DIFF_CHUNK>();
@@ -2879,8 +2983,8 @@ fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
     a.iter().zip(b).position(|(x, y)| x != y).map(|i| offset + i)
 }
 
-/// Where `a` and `b` last differ within their common length.
-fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
+#[inline(always)]
+fn last_difference_portable(a: &[u8], b: &[u8]) -> Option<usize> {
     let len = a.len().min(b.len());
     let (a_chunks, a_tail) = a[..len].as_chunks::<DIFF_CHUNK>();
     let (b_chunks, b_tail) = b[..len].as_chunks::<DIFF_CHUNK>();
@@ -2888,11 +2992,52 @@ fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
         return Some(len - a_tail.len() + i);
     }
     let chunk = a_chunks.iter().zip(b_chunks).rposition(|(x, y)| x != y)?;
-    a_chunks[chunk]
-        .iter()
-        .zip(&b_chunks[chunk])
-        .rposition(|(x, y)| x != y)
+    a_chunks[chunk].iter().zip(&b_chunks[chunk]).rposition(|(x, y)| x != y)
         .map(|i| chunk * DIFF_CHUNK + i)
+}
+
+/// `a` and `b` have equal lengths; the caller has checked AVX2 support.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn difference_avx2<const REVERSE: bool>(a: &[u8], b: &[u8]) -> Option<usize> {
+    use std::arch::x86_64::{_mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
+
+    let mut offset = if REVERSE {
+        a.len()
+    } else {
+        0
+    };
+    while if REVERSE {
+        offset >= DIFF_CHUNK
+    } else {
+        a.len() - offset >= DIFF_CHUNK
+    } {
+        if REVERSE {
+            offset -= DIFF_CHUNK;
+        }
+        // SAFETY: each load is fully inside both equal-length slices, including unaligned addresses.
+        let mask = unsafe {
+            let x = _mm256_loadu_si256(a.as_ptr().add(offset).cast());
+            let y = _mm256_loadu_si256(b.as_ptr().add(offset).cast());
+            !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(x, y)) as u32)
+        };
+        if mask != 0 {
+            let i = if REVERSE {
+                31 - mask.leading_zeros()
+            } else {
+                mask.trailing_zeros()
+            };
+            return Some(offset + i as usize);
+        }
+        if !REVERSE {
+            offset += DIFF_CHUNK;
+        }
+    }
+    if REVERSE {
+        last_difference_portable(&a[..offset], &b[..offset])
+    } else {
+        first_difference_portable(&a[offset..], &b[offset..]).map(|i| offset + i)
+    }
 }
 
 #[cfg(test)]
@@ -2922,6 +3067,35 @@ mod difference_tests {
         }
     }
 
+    #[test]
+    fn differences_across_large_windows_and_unaligned_slices() {
+        for len in [31, 32, 33, 1023, 1024, 1025, 1055, 1056, 1057, 2047, 2048, 2049, 4096, 65537] {
+            let storage: Vec<u8> = (0..len + 3).map(|i| (i * 7 + 3) as u8).collect();
+            let a = &storage[1..1 + len];
+            let mut b = a.to_vec();
+            assert_eq!(first_difference(a, &b), None, "len={len}");
+            assert_eq!(last_difference(a, &b), None, "len={len}");
+            let points = [0, 1, 31, 32, 33, 63, 64, 65, 95, 96, 97, 127, 128, 129, 1023, 1024, 1025, 1055, 1056, 1057,
+                len.saturating_sub(1057), len.saturating_sub(1056),
+                len.saturating_sub(1025), len.saturating_sub(1024),
+                len.saturating_sub(129), len.saturating_sub(128), len.saturating_sub(127),
+                len.saturating_sub(97), len.saturating_sub(96), len.saturating_sub(65),
+                len.saturating_sub(64), len.saturating_sub(33), len.saturating_sub(32), len - 1];
+            for &at in &points {
+                if at >= len {
+                    continue;
+                }
+                b[at] ^= 0x80;
+                assert_eq!(first_difference(a, &b), Some(at), "len={len} at={at}");
+                assert_eq!(last_difference(a, &b), Some(at), "len={len} at={at}");
+                b[at] ^= 0x80;
+            }
+            b[1] ^= 1;
+            b[len - 2] ^= 1;
+            assert_eq!(first_difference(a, &b), Some(1), "len={len}");
+            assert_eq!(last_difference(a, &b), Some(len - 2), "len={len}");
+        }
+    }
     #[test]
     fn differences_ignore_bytes_past_the_shorter_slice() {
         let a = [0; 65];
@@ -3614,78 +3788,37 @@ mod wide_tests {
     }
 }
 
-/// What [`Shadow::copy_back`] does with a piece that differs from the
-/// snapshot: `host` is the copy's bytes there, `old` the snapshot's. From
-/// the first byte that differs to the last, title memory is read into
-/// `title` (scratch, sized to that stretch) by `read` (the stretch's offset
-/// in the piece, where to), the GPU's bytes are put in and `host` takes the
-/// result. The stretch's offset in the piece and its length if that changed
-/// title memory; none if nothing differs or title memory is not there.
-/// `runs` takes the runs of the stretch (offsets into `title`, lengths)
-/// whose bytes are the GPU's and differ from the title's as read: only
-/// those are to be written, so a title write that lands between the read
-/// and the write elsewhere in the stretch stays (upstream VIctory #2009).
-/// `mask` is scratch.
+/// Merges a changed piece for a waited-for submission. Only the stretch
+/// between its first and last GPU changes needs a title read. Keep that
+/// read intact for `put_changed`, which compares it with the merged bytes
+/// before writing. Both scratch buffers are reused across pieces.
 fn back_piece(
     host: &mut [u8],
     old: &[u8],
     title: &mut Vec<u8>,
-    mask: &mut Vec<u8>,
-    runs: &mut Vec<(usize, usize)>,
+    merged: &mut Vec<u8>,
     read: impl FnOnce(usize, &mut [u8]) -> bool,
-) -> Option<(usize, usize)> {
-    runs.clear();
-    // From the first byte that differs to the last: title memory is read
-    // and written there only (a shader that sets a few words of a piece
-    // cost a read, a walk and a write of all 64 KiB of it).
+) -> Option<usize> {
     let first = first_difference(host, old)?;
     let last = last_difference(host, old).unwrap_or(first);
-    let n = last + 1 - first;
     let (host, old) = (&mut host[first..=last], &old[first..=last]);
     title.clear();
-    title.resize(n, 0);
+    title.resize(host.len(), 0);
     if !read(first, title) {
         return None;
     }
-    // Title memory with the GPU's bytes put in; the copy takes the title's
-    // bytes in turn.
-    // Without a branch, so the loop runs many bytes at a time: the GPU's
-    // byte where the copy's byte is not what it was before the submission
-    // and the title left its byte as it was, else the title's. (With the
-    // two searches above this was 44 ms a frame for 970 pieces.)
-    // Where the shader and the title both changed a byte while the GPU ran,
-    // the title's stays: the shader computed its byte from the copy's older
-    // data (one cleared a bit of a record the title had already replaced,
-    // and copying it back broke the title's object: an access violation
-    // through 0xffffffff00000000; PalmVIDev e0b70476, VIctory f39c6c2).
-    mask.clear();
-    mask.resize(n, 0);
+    merged.resize(host.len(), 0);
     let mut differs = 0u8;
-    for (((t, h), o), m) in title.iter_mut().zip(host.iter_mut()).zip(old).zip(mask.iter_mut()) {
-        let gpu = if (*h != *o) & (*t == *o) { 0xffu8 } else { 0 };
-        let merged = (*t & !gpu) | (*h & gpu);
-        *m = merged ^ *t;
-        differs |= *m;
-        *t = merged;
-        *h = merged;
+    for (((&t, h), &o), out) in title.iter().zip(host.iter_mut()).zip(old).zip(merged.iter_mut()) {
+        // Concurrent CPU changes take precedence over a GPU value derived
+        // from the old snapshot. The shadow takes the same merged value.
+        let take_gpu = if (*h != o) & (t == o) { 0xffu8 } else { 0 };
+        let value = (t & !take_gpu) | (*h & take_gpu);
+        differs |= value ^ t;
+        *h = value;
+        *out = value;
     }
-    if differs == 0 {
-        return None;
-    }
-    let mut i = 0;
-    while i < n {
-        while i < n && mask[i] == 0 {
-            i += 1;
-        }
-        let start = i;
-        while i < n && mask[i] != 0 {
-            i += 1;
-        }
-        if i > start {
-            runs.push((start, i - start));
-        }
-    }
-    Some((first, n))
+    (differs != 0).then_some(first)
 }
 
 /// Since the last frame-rate line, of [`Shadow::merge_under_writes`]: pages
@@ -4110,8 +4243,7 @@ mod merge_tests {
     #[test]
     fn a_piece_put_back_reads_only_its_stretch() {
         let old: Vec<u8> = (0..PIECE).map(|i| (i * 7 + i / 251) as u8).collect();
-        // The title wrote 7 and 40,000 since the snapshot; the GPU wrote 5,
-        // 9 and 40,000 (the GPU's byte wins where both wrote).
+        // The title wrote 7 and 40,000; the GPU wrote 5 and 9.
         let mut title_memory = old.clone();
         title_memory[7] ^= 0x11;
         title_memory[40_000] ^= 0x22;
@@ -4120,15 +4252,14 @@ mod merge_tests {
             host[at] ^= 0x33;
         }
         let gpu = host.clone();
-        let mut scratch = Vec::new();
-        let (mut mask, mut runs) = (Vec::new(), Vec::new());
+        let (mut was, mut scratch) = (Vec::new(), Vec::new());
         let mut asked = None;
         let read = |first: usize, into: &mut [u8]| {
             asked = Some((first, into.len()));
             into.copy_from_slice(&title_memory[first..first + into.len()]);
             true
         };
-        assert_eq!(back_piece(&mut host, &old, &mut scratch, &mut mask, &mut runs, read), Some((5, 5)));
+        assert_eq!(back_piece(&mut host, &old, &mut was, &mut scratch, read), Some(5));
         assert_eq!(asked, Some((5, 5)));
         let mut wanted = title_memory[5..10].to_vec();
         wanted[0] = gpu[5];
@@ -4136,17 +4267,18 @@ mod merge_tests {
         assert_eq!(scratch, wanted);
         assert_eq!(host[5..10], wanted);
         // Only the GPU's two bytes are written back (upstream #2009).
-        assert_eq!(runs, [(0, 1), (4, 1)]);
+        assert_eq!(was, title_memory[5..10]);
+        assert_eq!(changed_runs(&was, &scratch), [(0, 1), (4, 1)]);
         // The copy outside the stretch is left as it was.
         assert!(host[..5] == gpu[..5] && host[10..] == gpu[10..]);
         assert!(scratch.capacity() < PIECE / 2, "scratch of {} bytes for a stretch of 5", scratch.capacity());
 
         // Nothing differs: title memory is not read.
         let mut same = old.clone();
-        assert_eq!(back_piece(&mut same, &old, &mut scratch, &mut mask, &mut runs, |_, _| unreachable!()), None);
+        assert_eq!(back_piece(&mut same, &old, &mut was, &mut scratch, |_, _| unreachable!()), None);
         // Title memory not there: nothing to write, the copy unchanged.
         let mut host = gpu.clone();
-        assert_eq!(back_piece(&mut host, &old, &mut scratch, &mut mask, &mut runs, |_, _| false), None);
+        assert_eq!(back_piece(&mut host, &old, &mut was, &mut scratch, |_, _| false), None);
         assert!(host == gpu);
         // The GPU wrote what the title holds already: nothing to write.
         let mut title_memory = old.clone();
@@ -4157,10 +4289,10 @@ mod merge_tests {
             into.copy_from_slice(&title_memory[first..first + into.len()]);
             true
         };
-        assert_eq!(back_piece(&mut host, &old, &mut scratch, &mut mask, &mut runs, read), None);
+        assert_eq!(back_piece(&mut host, &old, &mut was, &mut scratch, read), None);
         // A whole piece changed: the scratch grows to it.
         let mut host: Vec<u8> = old.iter().map(|b| !b).collect();
-        assert_eq!(back_piece(&mut host, &old, &mut scratch, &mut mask, &mut runs, |_, into| into.len() == PIECE), Some((0, PIECE)));
+        assert_eq!(back_piece(&mut host, &old, &mut was, &mut scratch, |_, into| into.len() == PIECE), Some(0));
         assert_eq!(scratch.len(), PIECE);
     }
 
@@ -4178,15 +4310,16 @@ mod merge_tests {
         let mut title_memory = old.clone();
         title_memory[3] = 44;
         title_memory[5] = 66; // the title alone
-        let (mut scratch, mut mask, mut runs) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut was, mut scratch) = (Vec::new(), Vec::new());
         let read = |first: usize, into: &mut [u8]| {
             into.copy_from_slice(&title_memory[first..first + into.len()]);
             true
         };
-        assert_eq!(back_piece(&mut host, &old, &mut scratch, &mut mask, &mut runs, read), Some((1, 4)));
+        assert_eq!(back_piece(&mut host, &old, &mut was, &mut scratch, read), Some(1));
         assert_eq!(scratch, [20, 3, 44, 50], "the title's byte where both changed");
         assert_eq!(host[1..5], [20, 3, 44, 50], "the copy takes the result");
-        assert_eq!(runs, [(0, 1), (3, 1)], "the GPU's bytes only");
+        assert_eq!(was, title_memory[1..5]);
+        assert_eq!(changed_runs(&was, &scratch), [(0, 1), (3, 1)], "the GPU's bytes only");
     }
 
 
@@ -5557,21 +5690,15 @@ impl Shadow {
             // Sized to each stretch read (`back_piece`): a zeroed 64 KiB per
             // range, most of whose ranges differ nowhere, was most of the
             // work for small ranges.
-            let (mut title, mut mask, mut runs) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut title, mut merged) = (Vec::new(), Vec::new());
             for (at, n) in differing {
                 // SAFETY: inside the mapping; only the submitting thread
                 // writes it.
                 let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
                 let old = &before[at - from..at - from + n];
                 let read = |first: usize, title: &mut [u8]| crate::host::read_into((start + at + first) as *const u8, title);
-                let Some((first, n)) = back_piece(host, old, &mut title, &mut mask, &mut runs, read) else {
-                    continue;
-                };
-                // Title memory as read, beside it with the card's bytes put
-                // in: only the dwords that differ are written.
-                let was: Vec<u8> = title.iter().zip(&mask).map(|(now, changed)| now ^ changed).collect();
-                if !runs.is_empty() {
-                    written += put_changed(start + at + first, &was[..n], &title[..n]);
+                if let Some(first) = back_piece(host, old, &mut title, &mut merged, read) {
+                    written += put_changed(start + at + first, &title, &merged);
                 }
             }
             // Our write shows as a title write at the copy's next refresh,
@@ -8251,13 +8378,15 @@ impl Shadow {
             return 0;
         }
         let (from, to) = pieces.iter().fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.1)));
-        let skip: Vec<(usize, usize)> = {
+        let mut skip: Vec<(usize, usize)> = {
             let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
             let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
             let mut skip: Vec<(usize, usize)> = dirty.iter().copied().filter(|&(a, b)| a < to && b > from).collect();
             sent.near(fetched_after, from, to, &mut skip);
             skip
         };
+        skip.sort_unstable();
+        let mut scratch = Vec::new();
         let mut put = 0;
         let has_mode2 = self.any_piece_gpu_only();
         for &(lo, hi, now) in pieces {
@@ -8270,15 +8399,21 @@ impl Shadow {
             if !self.ensure_staging_committed(lo, hi) {
                 continue;
             }
-            let near: Vec<(usize, usize)> = skip.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
-            let parts: Vec<(usize, usize)> = outside(lo, hi, near).into_iter().map(|(a, b)| (a - lo, b - lo)).collect();
+            let whole = [(0, hi - lo)];
+            let parts = if skip.is_empty() {
+                &whole[..]
+            } else {
+                scratch.clear();
+                visit_outside(lo, hi, &skip, |a, b| scratch.push((a - lo, b - lo)));
+                &scratch[..]
+            };
             // SAFETY: inside the mapping (checked above), in a range
             // declared and not done with, which no refresh writes; the
             // title's bytes are kept out by the lock; the caller's.
             // Where title memory is not mapped the CPU's side keeps what
             // the card wrote, as before.
             let merged =
-                unsafe { crate::land::piece(self.start as usize + lo, now as *const u8, self.data.add(lo), &parts, true, notes, self) };
+                unsafe { crate::land::piece(self.start as usize + lo, now as *const u8, self.data.add(lo), parts, true, notes, self) };
             self.walls_merged(hi - lo, merged as usize);
             if merged > 0 {
                 self.note_landing(lo, hi);
