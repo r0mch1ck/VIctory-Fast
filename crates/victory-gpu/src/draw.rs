@@ -1190,6 +1190,76 @@ struct BoundsIndex {
     groups: Vec<BoundsGroup>,
     changed: Vec<u32>,
     covered: usize,
+    ranks: crate::host::ByCopy<u32>,
+    rebind_work: usize,
+}
+
+impl BoundsIndex {
+    fn mark(&mut self, rank: u32) {
+        let group = &mut self.groups[rank as usize];
+        if !group.marked {
+            group.marked = true;
+            self.covered += group.count;
+            self.changed.push(rank);
+        }
+    }
+
+    fn has_earlier(&self, rank: u32, first: u32, pos: u32) -> bool {
+        let mut at = self.groups[rank as usize].head;
+        while at != u32::MAX {
+            if first <= at && at < pos {
+                return true;
+            }
+            at = self.slots[at as usize].1;
+        }
+        false
+    }
+
+    /// Retarget a repeated view only if neither copy's first insertion into
+    /// this reduction chunk moves. The partial and final hash-table traversal
+    /// orders then remain identical to an unconditionally rebuilt projection.
+    fn rebind(&mut self, pos: u32, target: usize) -> bool {
+        const MAX_LINK_VISITS: usize = 2048;
+        let Some(&new) = self.ranks.get(&target) else { return false };
+        let old = self.slots[pos as usize].0;
+        let old_group = &self.groups[old as usize];
+        let work = old_group.count * 2 + self.groups[new as usize].count;
+        if old_group.count < 2 || work > MAX_LINK_VISITS - self.rebind_work {
+            return false;
+        }
+        let chunk = span_chunk_len(self.slots.len()) as u32;
+        let first = pos / chunk * chunk;
+        if !self.has_earlier(old, first, pos) || !self.has_earlier(new, first, pos) {
+            return false;
+        }
+
+        let mut previous = u32::MAX;
+        let mut at = old_group.head;
+        while at != pos {
+            previous = at;
+            at = self.slots[at as usize].1;
+        }
+        // Mark both before transferring the slot so their combined covered
+        // count remains exact, even when just one group was already marked.
+        self.mark(old);
+        self.mark(new);
+        let next = self.slots[pos as usize].1;
+        if previous == u32::MAX {
+            self.groups[old as usize].head = next;
+        } else {
+            self.slots[previous as usize].1 = next;
+        }
+        self.groups[old as usize].count -= 1;
+        self.slots[pos as usize] = (new, self.groups[new as usize].head);
+        self.groups[new as usize].head = pos;
+        self.groups[new as usize].count += 1;
+        self.rebind_work += work;
+        true
+    }
+}
+
+fn span_chunk_len(slots: usize) -> usize {
+    slots.div_ceil(4).max(4096)
 }
 
 impl DenseRanges {
@@ -1218,17 +1288,19 @@ impl DenseRanges {
                 if pos != u32::MAX {
                     let (_, (old, _, _), old_from, old_to) = &self.dense[pos as usize];
                     if !std::sync::Arc::ptr_eq(old, &cached.0) {
-                        self.dirty = true;
+                        if !self.dirty {
+                            let target = std::sync::Arc::as_ptr(&cached.0) as usize;
+                            if self.bounds_index.as_mut().is_some_and(|index| index.rebind(pos, target)) {
+                                self.bounds_dirty = true;
+                            } else {
+                                self.dirty = true;
+                            }
+                        }
                     } else if *old_from != from || *old_to != to {
                         self.bounds_dirty = true;
                         if !self.dirty && let Some(index) = &mut self.bounds_index {
                             let group = index.slots[pos as usize].0;
-                            let state = &mut index.groups[group as usize];
-                            if !state.marked {
-                                state.marked = true;
-                                index.covered += state.count;
-                                index.changed.push(group);
-                            }
+                            index.mark(group);
                         }
                     }
                     self.dense[pos as usize] = (slot, cached, from, to);
@@ -1286,7 +1358,9 @@ impl DenseRanges {
                 group.head = pos as u32;
                 group.count += 1;
             }
-            self.bounds_index = Some(BoundsIndex { slots, groups, changed: Vec::new(), covered: 0 });
+            self.bounds_index = Some(BoundsIndex {
+                slots, groups, changed: Vec::new(), covered: 0, ranks, rebind_work: 0,
+            });
         } else if let Some(index) = &mut self.bounds_index {
             if index.covered > self.dense.len() / 4 {
                 for &rank in &index.changed {
@@ -1319,6 +1393,7 @@ impl DenseRanges {
                 index.groups[rank as usize].marked = false;
             }
             index.covered = 0;
+            index.rebind_work = 0;
         }
         self.bounds_dirty = false;
     }
@@ -1942,7 +2017,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let snapshot = if ranges.dirty {
         let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Default::default();
         if !ranges.dense.is_empty() {
-            let chunk_len = ranges.dense.len().div_ceil(4).max(4096);
+            let chunk_len = span_chunk_len(ranges.dense.len());
             let span_chunks: Vec<&[(u32, CachedSlot, u64, u64)]> = ranges.dense.chunks(chunk_len).collect();
             let partial: Vec<std::sync::OnceLock<crate::host::ByCopy<(usize, u64, u64)>>> =
                 span_chunks.iter().map(|_| Default::default()).collect();
