@@ -2329,38 +2329,44 @@ const NOT_WATCHED: u8 = 2;
 /// Watched, not by the kernel but by the guards, when last asked about.
 const GUARDED: u8 = 3;
 
-// Fixed-size equality compiles to two SIMD comparisons on Windows x64.
-// Only the first or last unequal chunk needs a byte-wise search.
-const DIFF_CHUNK: usize = 32;
+// Check the edge first so a nearby difference does not scan a large window.
+// Equal interiors are compared in wider windows to reduce per-chunk overhead.
+const DIFF_EDGE: usize = 32;
+const DIFF_WINDOW: usize = 1024;
 
 /// Where `a` and `b` first differ within their common length.
 fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
     let len = a.len().min(b.len());
-    let (a_chunks, a_tail) = a[..len].as_chunks::<DIFF_CHUNK>();
-    let (b_chunks, b_tail) = b[..len].as_chunks::<DIFF_CHUNK>();
-    let (offset, a, b) = match a_chunks.iter().zip(b_chunks).position(|(x, y)| x != y) {
-        Some(i) => (i * DIFF_CHUNK, &a_chunks[i][..], &b_chunks[i][..]),
-        None => (len - a_tail.len(), a_tail, b_tail),
-    };
-    a.iter().zip(b).position(|(x, y)| x != y).map(|i| offset + i)
+    let edge = len.min(DIFF_EDGE);
+    if a[..edge] != b[..edge] {
+        return a[..edge].iter().zip(&b[..edge]).position(|(x, y)| x != y);
+    }
+    let mut offset = edge;
+    for (x, y) in a[edge..len].chunks(DIFF_WINDOW).zip(b[edge..len].chunks(DIFF_WINDOW)) {
+        if x != y {
+            return x.iter().zip(y).position(|(x, y)| x != y).map(|i| offset + i);
+        }
+        offset += x.len();
+    }
+    None
 }
 
 /// Where `a` and `b` last differ within their common length.
 fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
     let len = a.len().min(b.len());
-    let (a_chunks, a_tail) = a[..len].as_chunks::<DIFF_CHUNK>();
-    let (b_chunks, b_tail) = b[..len].as_chunks::<DIFF_CHUNK>();
-    if let Some(i) = a_tail.iter().zip(b_tail).rposition(|(x, y)| x != y) {
-        return Some(len - a_tail.len() + i);
+    let edge = len.saturating_sub(DIFF_EDGE);
+    if a[edge..len] != b[edge..len] {
+        return a[edge..len].iter().zip(&b[edge..len]).rposition(|(x, y)| x != y).map(|i| edge + i);
     }
-    let chunk = a_chunks.iter().zip(b_chunks).rposition(|(x, y)| x != y)?;
-    a_chunks[chunk]
-        .iter()
-        .zip(&b_chunks[chunk])
-        .rposition(|(x, y)| x != y)
-        .map(|i| chunk * DIFF_CHUNK + i)
+    let mut end = edge;
+    for (x, y) in a[..edge].rchunks(DIFF_WINDOW).zip(b[..edge].rchunks(DIFF_WINDOW)) {
+        end -= x.len();
+        if x != y {
+            return x.iter().zip(y).rposition(|(x, y)| x != y).map(|i| end + i);
+        }
+    }
+    None
 }
-
 #[cfg(test)]
 mod difference_tests {
     use super::{first_difference, last_difference};
@@ -2388,6 +2394,31 @@ mod difference_tests {
         }
     }
 
+    #[test]
+    fn differences_across_large_windows_and_unaligned_slices() {
+        for len in [31, 32, 33, 1023, 1024, 1025, 1055, 1056, 1057, 4096, 65537] {
+            let storage: Vec<u8> = (0..len + 3).map(|i| (i * 7 + 3) as u8).collect();
+            let a = &storage[1..1 + len];
+            let mut b = a.to_vec();
+            assert_eq!(first_difference(a, &b), None, "len={len}");
+            assert_eq!(last_difference(a, &b), None, "len={len}");
+            let points = [0, 1, 31, 32, 33, 1023, 1024, 1025, 1055, 1056, 1057,
+                len.saturating_sub(1057), len.saturating_sub(1056),
+                len.saturating_sub(1025), len.saturating_sub(1024),
+                len.saturating_sub(33), len.saturating_sub(32), len - 1];
+            for &at in &points {
+                if at >= len { continue; }
+                b[at] ^= 0x80;
+                assert_eq!(first_difference(a, &b), Some(at), "len={len} at={at}");
+                assert_eq!(last_difference(a, &b), Some(at), "len={len} at={at}");
+                b[at] ^= 0x80;
+            }
+            b[1] ^= 1;
+            b[len - 2] ^= 1;
+            assert_eq!(first_difference(a, &b), Some(1), "len={len}");
+            assert_eq!(last_difference(a, &b), Some(len - 2), "len={len}");
+        }
+    }
     #[test]
     fn differences_ignore_bytes_past_the_shorter_slice() {
         let a = [0; 65];
