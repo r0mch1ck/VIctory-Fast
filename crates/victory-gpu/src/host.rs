@@ -9805,9 +9805,19 @@ impl HostList {
         self.list6.get_or_init(|| self.list.cast().ok()).as_ref()
     }
 
+    /// Keeps the interface for this list or remembers that it is unsupported.
+    /// Other query errors leave the cache empty so the next call can retry.
     #[inline]
     pub(crate) fn list7(&self) -> Option<&ID3D12GraphicsCommandList7> {
-        self.list7.get_or_init(|| self.list.cast().ok()).as_ref()
+        if let Some(cached) = self.list7.get() {
+            return cached.as_ref();
+        }
+        let interface = match self.list.cast() {
+            Ok(interface) => Some(interface),
+            Err(err) if err.code() == windows::Win32::Foundation::E_NOINTERFACE => None,
+            Err(_) => return None,
+        };
+        self.list7.get_or_init(|| interface).as_ref()
     }
 
     /// Returns `ID3D12GraphicsCommandList7` when the host device supports
