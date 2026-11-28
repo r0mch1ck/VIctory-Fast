@@ -5169,9 +5169,29 @@ fn landable(line: &[Option<u64>], completed: u64) -> usize {
 /// the hash, so the second of them may find it stored already and not
 /// flag it.
 fn flagged_pieces(flags: impl Iterator<Item = (usize, u32, bool)>) -> Vec<(usize, u32)> {
+    collect_flagged_pieces(flags, |_| {})
+}
+
+fn collect_flagged_pieces(flags: impl Iterator<Item = (usize, u32, bool)>, wanted_count: impl FnOnce(usize)) -> Vec<(usize, u32)> {
     let mut pieces: Vec<(usize, u32)> = flags.filter_map(|(copy, piece, wanted)| wanted.then_some((copy, piece))).collect();
+    wanted_count(pieces.len());
     pieces.sort_unstable();
     pieces.dedup();
+    pieces
+}
+
+#[cfg(feature = "diagnostics")]
+pub(super) fn profiled_flagged_pieces(
+    flags: impl Iterator<Item = (usize, u32, bool)>,
+    fence: u64,
+    pieces_per_range: impl Iterator<Item = u32>,
+    observations: &mut Vec<crate::timeline::RelayPlan>,
+) -> Vec<(usize, u32)> {
+    let mut plan = crate::timeline::RelayPlan::start(fence, pieces_per_range);
+    let mut wanted = 0;
+    let pieces = collect_flagged_pieces(flags, |count| wanted = count);
+    plan.selected(wanted, pieces.len());
+    observations.push(plan);
     pieces
 }
 
@@ -7771,6 +7791,8 @@ impl Host {
         // have run, and their dwords are given to no other plan before these
         // are done with (`card_done`).
         let differs = differs.map(|(differs, dwords)| unsafe { std::slice::from_raw_parts(differs as *const u32, dwords) });
+        #[cfg(feature = "diagnostics")]
+        let mut observations = crate::timeline::on().then(Vec::new);
         if let Some(differs) = differs {
             // Pieces caught while a later flight was at them (`torn`).
             let suspects = fetch.as_ref().map(|f| &f.suspects);
@@ -7788,6 +7810,13 @@ impl Host {
                             (std::sync::Arc::as_ptr(&r.shadow) as usize, r.span.first + p, wanted)
                         })
                     });
+                #[cfg(feature = "diagnostics")]
+                let fetched = if let Some(rows) = observations.as_mut() {
+                    profiled_flagged_pieces(flags, behind, plan.ranges.iter().filter(|r| !r.picked).map(|r| r.span.pieces), rows)
+                } else {
+                    flagged_pieces(flags)
+                };
+                #[cfg(not(feature = "diagnostics"))]
                 let fetched = flagged_pieces(flags);
                 for r in plan.ranges.iter().filter(|r| !r.picked) {
                     let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
@@ -7817,7 +7846,17 @@ impl Host {
                 }
             }
         }
+        #[cfg(feature = "diagnostics")]
+        if differs.is_none() && let Some(rows) = observations.as_mut() {
+            rows.extend(plans.iter().map(|&(plan, fence)| {
+                crate::timeline::RelayPlan::start(fence, plan.ranges.iter().filter(|r| !r.picked).map(|r| r.span.pieces))
+            }));
+        }
+        #[cfg(feature = "diagnostics")]
+        let mut order_time = None;
         if land::on() {
+            #[cfg(feature = "diagnostics")]
+            let start = observations.as_ref().map(|_| crate::timeline::ticks());
             // In the order they are landed, each byte of a copy once.
             let keys: Vec<land::Piece> =
                 pieces.iter().map(|(shadow, lo, hi, _)| (shadow.id(), shadow.span().0 as usize + lo, hi - lo)).collect();
@@ -7832,8 +7871,16 @@ impl Host {
                     (shadow.clone(), lo, lo + len, at)
                 })
                 .collect();
+            #[cfg(feature = "diagnostics")]
+            if let Some(start) = start {
+                order_time = Some((start, crate::timeline::ticks()));
+            }
         }
         land::spent(land::stat::GATHER, gathering);
+        #[cfg(feature = "diagnostics")]
+        if let Some(rows) = observations {
+            crate::timeline::relay_plans(&rows, order_time);
+        }
         if fetch.is_none() {
             *fetch = self.make_relay_fetch();
         }

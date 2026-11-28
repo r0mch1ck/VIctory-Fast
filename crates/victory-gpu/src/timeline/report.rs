@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
-use super::record::{COPY_QUEUE, DEPTH, Data, Event, Kind, frequency};
+use super::record::{COPY_QUEUE, DEPTH, Data, Event, Kind, RELAY_NO_MAP, frequency};
 
 /// The process's threads at a moment.
 #[derive(Default)]
@@ -274,7 +274,7 @@ impl Trace {
         };
         for (i, e) in events.iter().enumerate() {
             match e.kind {
-                Kind::Span | Kind::Calls | Kind::Kernel => trace.spans.entry(e.thread).or_default().push(i),
+                Kind::Span | Kind::Calls | Kind::Kernel | Kind::RelayPlan => trace.spans.entry(e.thread).or_default().push(i),
                 Kind::Wait => trace.waits.entry(e.thread).or_default().push(Wait {
                     t0: e.t0,
                     t1: e.t1,
@@ -295,7 +295,7 @@ impl Trace {
                     trace.spans.entry(e.thread).or_default().push(i);
                 }
                 Kind::Frame => trace.frames.push((e.t1, e.thread)),
-                Kind::Told | Kind::Poll | Kind::Sample => {}
+                Kind::Told | Kind::Poll | Kind::Sample | Kind::RelayField => {}
             }
         }
         for waits in trace.waits.values_mut() {
@@ -681,6 +681,7 @@ pub(super) fn chrome(
     names: &mut Names,
     stacks: &[[usize; DEPTH]],
     threads: &Threads,
+    lost: usize,
     out: &mut impl std::io::Write,
 ) -> std::io::Result<()> {
     let start = trace.events.first().map_or(0, |e| e.t0);
@@ -694,11 +695,39 @@ pub(super) fn chrome(
             escaped(&name)
         )?;
     }
+    #[derive(Default)]
+    struct RelayCounts {
+        ranges: Option<u64>,
+        declared: Option<u64>,
+        wanted: Option<u64>,
+    }
+    let mut relay = HashMap::<_, RelayCounts>::new();
+    for e in trace.events.iter().filter(|e| e.kind == Kind::RelayField) {
+        let counts = relay.entry((e.thread, e.t0, e.a)).or_default();
+        match e.name {
+            "ranges" => counts.ranges = Some(e.b),
+            "declared" => counts.declared = Some(e.b),
+            "wanted" => counts.wanted = Some(e.b),
+            _ => {}
+        }
+    }
     for e in &trace.events {
         let (ts, dur) = (us(e.t0), us(e.t1) - us(e.t0));
         let (pid, tid, cpu) = (1, e.thread, e.cpu);
         match e.kind {
-            Kind::Wake => {}
+            Kind::Wake | Kind::RelayField => {}
+            Kind::RelayPlan => {
+                let Some(RelayCounts { ranges: Some(ranges), declared: Some(declared), wanted }) = relay.get(&(e.thread, e.t0, e.a)) else {
+                    continue;
+                };
+                if e.name == RELAY_NO_MAP {
+                    write!(out, ",\n{{\"ph\":\"i\",\"s\":\"t\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"cat\":\"relay\",\"name\":\"{}\",\
+                        \"args\":{{\"fence\":\"{}\",\"ranges\":{ranges},\"declared\":{declared}}}}}", e.name, e.a)?;
+                } else if let Some(wanted) = wanted {
+                    write!(out, ",\n{{\"ph\":\"X\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"dur\":{dur:.1},\"cat\":\"relay\",\"name\":\"{}\",\
+                        \"args\":{{\"fence\":\"{}\",\"ranges\":{ranges},\"declared\":{declared},\"wanted\":{wanted},\"unique\":{}}}}}", e.name, e.a, e.b)?;
+                }
+            }
             Kind::Told => write!(
                 out,
                 ",\n{{\"ph\":\"i\",\"s\":\"t\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"cat\":\"told\",\"name\":\"{}\",\"args\":{{\"at\":\"{:#x}\",\"value\":\"{:#x}\"}}}}",
@@ -767,7 +796,7 @@ pub(super) fn chrome(
             }
         }
     }
-    writeln!(out, "\n]}}")
+    writeln!(out, "\n],\"victoryRelay\":{{\"version\":1,\"lostEvents\":{lost}}}}}")
 }
 
 /// Writes both files.
@@ -782,7 +811,7 @@ pub(super) fn write(file: &std::path::Path, data: Data, before: &Threads, after:
     let beside = file.with_extension("txt");
     let written = std::fs::write(&beside, text).and_then(|()| {
         let mut out = std::io::BufWriter::new(std::fs::File::create(file)?);
-        chrome(&trace, &mut names, &data.stacks, after, &mut out)?;
+        chrome(&trace, &mut names, &data.stacks, after, lost, &mut out)?;
         std::io::Write::flush(&mut out)
     });
     match written {
@@ -794,6 +823,75 @@ pub(super) fn write(file: &std::path::Path, data: Data, before: &Threads, after:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // These tests record into the process's actual timeline buffer.
+    static RECORDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn relay_trace_identifies_its_format_even_without_plans() {
+        let trace = Trace::new(Vec::new(), &[]);
+        let mut json = Vec::new();
+        chrome(&trace, &mut Names::new(), &[], &Threads::default(), 0, &mut json).unwrap();
+        let json = String::from_utf8(json).unwrap();
+        assert!(json.contains("\"victoryRelay\":{\"version\":1,\"lostEvents\":0}"), "{json}");
+    }
+
+    #[test]
+    fn incomplete_relay_fields_do_not_become_zero_counts() {
+        let fence = u64::MAX;
+        let raw = vec![
+            event(Kind::RelayField, "ranges", 4, (5, 5), fence, 1),
+            event(Kind::RelayPlan, super::super::record::RELAY_SELECT, 4, (5, 8), fence, 0),
+        ];
+        let mut json = Vec::new();
+        chrome(&Trace::new(raw, &[]), &mut Names::new(), &[], &Threads::default(), 2, &mut json).unwrap();
+        let json = String::from_utf8(json).unwrap();
+        assert!(json.contains("\"lostEvents\":2"));
+        assert!(!json.contains("relay plan selection"));
+    }
+
+    #[test]
+    fn relay_plan_selection_reaches_the_chrome_writer() {
+        use super::super::record;
+        use crate::host::profiled_flagged_pieces;
+
+        let _recording = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+        record::make_room();
+        record::relay_plans(&[record::RelayPlan::start(100, [1].into_iter())], None);
+        record::begin();
+        record::frame();
+        record::sent(record::ticks(), 101, None);
+        record::sent(record::ticks(), 102, None);
+
+        let mut plans = Vec::new();
+        let flags = [(1, 0, true), (1, 1, false), (1, 2, true), (1, 1, true), (1, 2, true), (2, 0, false)];
+        let mut visits = 0;
+        let keys = profiled_flagged_pieces(flags.into_iter().inspect(|_| visits += 1), 101, [3, 2, 1].into_iter(), &mut plans);
+        let empty = profiled_flagged_pieces(std::iter::empty(), 102, [0].into_iter(), &mut plans);
+        plans.push(record::RelayPlan::start(103, [2, 1].into_iter()));
+        let t0 = record::ticks();
+        let ordered = crate::land::ordered(&[(1, 10, 4), (1, 12, 4)]);
+        record::relay_plans(&plans, Some((t0, record::ticks())));
+        record::frame();
+        let data = record::end();
+
+        assert_eq!(keys, [(1, 0), (1, 1), (1, 2)]);
+        assert_eq!(visits, flags.len());
+        assert!(empty.is_empty());
+        assert_eq!(ordered.iter().map(|p| p.2).sum::<usize>(), 6);
+        assert_eq!(data.lost, 0);
+        let trace = Trace::new(data.events, &[]);
+        let mut bytes = Vec::new();
+        chrome(&trace, &mut Names::new(), &data.stacks, &Threads::default(), data.lost, &mut bytes).unwrap();
+        let json = std::str::from_utf8(&bytes).unwrap();
+        assert!(json.contains("\"fence\":\"101\",\"ranges\":3,\"declared\":6,\"wanted\":4,\"unique\":3"));
+        assert!(json.contains("\"fence\":\"102\",\"ranges\":1,\"declared\":0,\"wanted\":0,\"unique\":0"));
+        assert!(json.contains("\"fence\":\"103\",\"ranges\":2,\"declared\":3}"));
+        assert!(!json.contains("\"fence\":\"100\""));
+        if let Some(path) = std::env::var_os("VICTORY_TEST_RELAY_TRACE") {
+            std::fs::write(path, bytes).unwrap();
+        }
+    }
 
     fn event(kind: Kind, name: &'static str, thread: u32, t: (u64, u64), a: u64, b: u64) -> Event {
         Event {
@@ -889,6 +987,7 @@ mod tests {
     fn real_waits_are_recorded_with_who_ended_them() {
         use super::super::{hooks, record, span};
         use std::sync::{Arc, Condvar, Mutex};
+        let _recording = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
         hooks::wrap_own();
         record::make_room();
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
@@ -949,7 +1048,7 @@ mod tests {
         let sites: Vec<String> = data.stacks.iter().map(|s| names.site(s)).collect();
         assert!(sites.iter().any(|s| s.contains("real_waits_are_recorded")), "{sites:?}");
         let mut json = Vec::new();
-        chrome(&trace, &mut names, &data.stacks, &Threads::now(), &mut json).unwrap();
+        chrome(&trace, &mut names, &data.stacks, &Threads::now(), data.lost, &mut json).unwrap();
         assert!(json.starts_with(b"{\"traceEvents\""));
         let text = summary(&trace, &mut names, &data.stacks, &Threads::now(), &Threads::now());
         assert!(text.contains("frames in"));
