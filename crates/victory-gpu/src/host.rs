@@ -5175,9 +5175,41 @@ struct FlaggedRun {
     last: u32,
 }
 
-fn flagged_pieces(flags: impl Iterator<Item = (usize, u32, bool)>) -> Vec<FlaggedRun> {
+enum FlaggedPieces {
+    Points(Vec<(usize, u32)>),
+    Runs(Vec<FlaggedRun>),
+}
+
+fn flagged_pieces(mut flags: impl Iterator<Item = (usize, u32, bool)>) -> FlaggedPieces {
+    // Evaluate each flag once, retaining only a bounded prefix to choose the representation.
+    let mut prefix = [(0usize, 0u32, false); 32];
+    let mut len = 0;
+    let mut previous: Option<(usize, u32)> = None;
+    let mut streak = 0;
+    while len < prefix.len() {
+        let Some(flag @ (copy, piece, wanted)) = flags.next() else { break };
+        prefix[len] = flag;
+        len += 1;
+        if wanted {
+            streak = if previous.is_some_and(|(c, p)| c == copy && piece > p && piece - p == 1) { streak + 1 } else { 1 };
+            previous = Some((copy, piece));
+            if streak >= 8 {
+                break;
+            }
+        } else {
+            streak = 0;
+            previous = None;
+        }
+    }
+    let all = prefix[..len].iter().copied().chain(flags);
+    if streak < 8 {
+        let mut points: Vec<_> = all.filter_map(|(copy, piece, wanted)| wanted.then_some((copy, piece))).collect();
+        points.sort_unstable();
+        points.dedup();
+        return FlaggedPieces::Points(points);
+    }
     let mut runs: Vec<FlaggedRun> = Vec::new();
-    for (copy, piece, wanted) in flags {
+    for (copy, piece, wanted) in all {
         if !wanted {
             continue;
         }
@@ -5190,36 +5222,80 @@ fn flagged_pieces(flags: impl Iterator<Item = (usize, u32, bool)>) -> Vec<Flagge
         runs.push(FlaggedRun { copy, first: piece, last: piece });
     }
     runs.sort_unstable_by_key(|run| (run.copy, run.first));
-    let mut merged: Vec<FlaggedRun> = Vec::with_capacity(runs.len());
-    for run in runs {
-        if let Some(last) = merged.last_mut() {
+    let mut used = 0;
+    for i in 0..runs.len() {
+        let run = runs[i];
+        if used > 0 {
+            let last = &mut runs[used - 1];
             if last.copy == run.copy && (run.first <= last.last || run.first - last.last == 1) {
                 last.last = last.last.max(run.last);
                 continue;
             }
         }
-        merged.push(run);
+        runs[used] = run;
+        used += 1;
     }
-    merged
+    runs.truncate(used);
+    FlaggedPieces::Runs(runs)
+}
+
+enum FlaggedRange<'a> {
+    One(Option<u32>),
+    Points { keys: std::slice::Iter<'a, (usize, u32)>, copy: usize, first: u32, count: u32 },
+    Runs { runs: std::slice::Iter<'a, FlaggedRun>, copy: usize, first: u32, end: u64, next: u64, limit: u64 },
+}
+
+impl Iterator for FlaggedRange<'_> {
+    type Item = u32;
+
+    fn next(&mut self) -> Option<u32> {
+        match self {
+            Self::One(value) => value.take(),
+            Self::Points { keys, copy, first, count } => {
+                let &(key_copy, piece) = keys.next()?;
+                if key_copy != *copy { return None; }
+                piece.checked_sub(*first).filter(|&p| p < *count)
+            }
+            Self::Runs { runs, copy, first, end, next, limit } => loop {
+                if *next < *limit {
+                    let piece = *next;
+                    *next += 1;
+                    return Some((piece - u64::from(*first)) as u32);
+                }
+                let run = runs.next()?;
+                if run.copy != *copy || u64::from(run.first) >= *end { return None; }
+                *next = u64::from(run.first.max(*first));
+                *limit = (u64::from(run.last) + 1).min(*end);
+            },
+        }
+    }
 }
 
 /// Relative positions of selected pieces in one declared range, in order.
-fn flagged_in_range(runs: &[FlaggedRun], copy: usize, first: u32, count: u32) -> impl Iterator<Item = u32> + '_ {
-    let start = runs.partition_point(|run| (run.copy, run.last) < (copy, first));
-    let end = u64::from(first) + u64::from(count);
-    runs[start..]
-        .iter()
-        .take_while(move |run| run.copy == copy && u64::from(run.first) < end)
-        .flat_map(move |run| {
-            let lo = u64::from(run.first.max(first));
-            let hi = (u64::from(run.last) + 1).min(end);
-            (lo..hi).map(move |piece| (piece - u64::from(first)) as u32)
-        })
+fn flagged_in_range(fetched: &FlaggedPieces, copy: usize, first: u32, count: u32) -> impl Iterator<Item = u32> + '_ {
+    if count == 0 { return FlaggedRange::One(None); }
+    match fetched {
+        FlaggedPieces::Points(points) => {
+            if count == 1 {
+                return FlaggedRange::One(points.binary_search(&(copy, first)).ok().map(|_| 0));
+            }
+            let start = points.partition_point(|&key| key < (copy, first));
+            FlaggedRange::Points { keys: points[start..].iter(), copy, first, count }
+        }
+        FlaggedPieces::Runs(runs) => {
+            let start = runs.partition_point(|run| (run.copy, run.last) < (copy, first));
+            if count == 1 {
+                let found = runs.get(start).is_some_and(|run| run.copy == copy && run.first <= first);
+                return FlaggedRange::One(found.then_some(0));
+            }
+            FlaggedRange::Runs { runs: runs[start..].iter(), copy, first, end: u64::from(first) + u64::from(count), next: 0, limit: 0 }
+        }
+    }
 }
 
 #[cfg(test)]
 mod relay_tests {
-    use super::{flagged_in_range, flagged_pieces, landable};
+    use super::{flagged_in_range, flagged_pieces, landable, FlaggedPieces};
 
     /// Two flights and what follows each: nothing of the second lands
     /// before the card has run it, and nothing behind a flight lands
@@ -5266,6 +5342,23 @@ mod relay_tests {
     }
 
     #[test]
+    fn adaptive_representations_evaluate_each_flag_once() {
+        use std::cell::Cell;
+        let evaluated = Cell::new(0);
+        let dense = flagged_pieces((0..40).map(|p| { evaluated.set(evaluated.get() + 1); (1, p, true) }));
+        assert!(matches!(dense, FlaggedPieces::Runs(_)));
+        assert_eq!(evaluated.get(), 40);
+        assert_eq!(flagged_in_range(&dense, 1, 38, 4).collect::<Vec<_>>(), [0, 1]);
+        let upper = flagged_pieces((0..8).map(|p| (1, p, true)).chain([(1, u32::MAX, true)]));
+        assert_eq!(flagged_in_range(&upper, 1, u32::MAX - 1, 4).collect::<Vec<_>>(), [1]);
+        evaluated.set(0);
+        let sparse = flagged_pieces((0..40).map(|p| { evaluated.set(evaluated.get() + 1); (1, p, p % 2 == 0) }));
+        assert!(matches!(sparse, FlaggedPieces::Points(_)));
+        assert_eq!(evaluated.get(), 40);
+        assert_eq!(flagged_in_range(&sparse, 1, 36, 4).collect::<Vec<_>>(), [0, 2]);
+    }
+
+    #[test]
     fn selected_ranges_preserve_overlap_copy_and_upper_boundary() {
         let (a, b) = (0x1000usize, 0x2000usize);
         let fetch = flagged_pieces([(a, u32::MAX, true), (a, u32::MAX - 1, true), (a, u32::MAX, false), (b, u32::MAX, true)].into_iter());
@@ -5275,7 +5368,7 @@ mod relay_tests {
         assert!(flagged_in_range(&fetch, a, u32::MAX, 0).next().is_none());
         assert_eq!(flagged_in_range(&fetch, b, u32::MAX - 1, 2).collect::<Vec<_>>(), [1]);
         assert!(flagged_in_range(&fetch, b + 1, u32::MAX, 1).next().is_none());
-        assert!(flagged_in_range(&[], a, 0, 1).next().is_none());
+        assert!(flagged_in_range(&flagged_pieces(std::iter::empty()), a, 0, 1).next().is_none());
     }
 }
 
