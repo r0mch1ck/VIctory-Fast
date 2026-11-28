@@ -806,7 +806,7 @@ pub(super) fn write(file: &std::path::Path, data: Data, before: &Threads, after:
     let trace = Trace::new(data.events, &stamps);
     let mut text = summary(&trace, &mut names, &data.stacks, before, after);
     if lost > 0 {
-        let _ = writeln!(text, "\n{lost} events were lost: the buffer was full");
+        let _ = writeln!(text, "\n{lost} reserved events were not recovered");
     }
     let beside = file.with_extension("txt");
     let written = std::fs::write(&beside, text).and_then(|()| {
@@ -848,6 +848,16 @@ mod tests {
         let json = String::from_utf8(json).unwrap();
         assert!(json.contains("\"lostEvents\":2"));
         assert!(!json.contains("relay plan selection"));
+    }
+
+    #[test]
+    fn text_report_counts_unrecovered_event_reservations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trace.json");
+        let data = Data { events: Vec::new(), stacks: Vec::new(), lost: 2 };
+        write(&path, data, &Threads::default(), &Threads::default(), Vec::new());
+        let text = std::fs::read_to_string(path.with_extension("txt")).unwrap();
+        assert!(text.contains("2 reserved events were not recovered"));
     }
 
     #[test]
