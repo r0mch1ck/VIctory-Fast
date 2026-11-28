@@ -445,18 +445,22 @@ impl Table {
         self.flushed_len = 0;
     }
 
-    /// A matching bucket or the first empty one. Taking the high bits of the
-    /// product mixes the source, kind and aligned byte offset into the probe.
+    /// A matching bucket or the first empty one. Use separate product bits for
+    /// the start and stride so adjacent occupied buckets do not form clusters.
     #[inline]
     fn key_bucket(&self, key: u64) -> usize {
-        let hash = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        let mut bucket = (hash >> (u64::BITS - LOOKUP_SLOTS.ilog2())) as usize;
+        let product = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let hash = product ^ product.rotate_left(31);
+        let bits = LOOKUP_SLOTS.ilog2();
+        let mut bucket = (hash >> (u64::BITS - bits)) as usize;
+        // Every odd step reaches every slot in a power-of-two table.
+        let step = (hash >> (u64::BITS - 2 * bits)) as usize | 1;
         loop {
             let entry = self.index[bucket];
             if entry == 0 || self.keys[usize::from(entry - 1)] == key {
                 return bucket;
             }
-            bucket = (bucket + 1) & (LOOKUP_SLOTS - 1);
+            bucket = (bucket + step) & (LOOKUP_SLOTS - 1);
         }
     }
 
@@ -472,10 +476,16 @@ impl Table {
         let place = |i: u32| u64::from(self.base + i * SLOT);
         let track_budget = super::budget_enabled();
         let len = self.len as usize;
-        let bucket = (len > LINEAR_JOBS).then(|| self.key_bucket(key));
-        let existing = match bucket {
-            Some(bucket) => self.index[bucket].checked_sub(1).map(usize::from),
-            None => self.keys[..len].iter().rposition(|&k| k == key),
+        let mut index_bucket = None;
+        let existing = if len <= LINEAR_JOBS {
+            self.keys[..len].iter().rposition(|&k| k == key)
+        } else if self.keys[len - 1] == key {
+            // Repeated executions of the newest job need no hash probe.
+            Some(len - 1)
+        } else {
+            let bucket = self.key_bucket(key);
+            index_bucket = Some(bucket);
+            self.index[bucket].checked_sub(1).map(usize::from)
         };
         if let Some(i) = existing {
             if !track_budget {
@@ -498,7 +508,9 @@ impl Table {
         self.keys[i as usize] = key;
         self.times[i as usize] = 1;
         self.len = i + 1;
-        if let Some(bucket) = bucket {
+        if len > LINEAR_JOBS {
+            // A hit on the newest job reaches here only when its budget count saturated.
+            let bucket = index_bucket.unwrap_or_else(|| self.key_bucket(key));
             self.index[bucket] = i as u16 + 1;
         } else if len == LINEAR_JOBS {
             self.index.fill(0);
