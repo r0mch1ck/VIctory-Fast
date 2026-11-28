@@ -4958,8 +4958,10 @@ struct Deferred {
     ring_leases: Vec<UploadLease>,
     /// Standalone transient uploads (`plane_upload`, `card_steps > 1`), retired async on clear/drop.
     owned_uploads: Vec<(Chunk, u64)>,
-    /// Structural [`ListFront`] pre-folded at `Close()` / `take_coming()` (`CPU-03`).
-    cached_front: Option<ListFront>,
+    /// How the first submit can consume the immutable steps after Close/take_coming.
+    cached_front: Option<StoredFront>,
+    /// Even two empty intervals at different addresses can form a nonempty hull in a fold.
+    has_empty_refresh: bool,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
@@ -5040,6 +5042,7 @@ impl Deferred {
             retire_com_async(owned);
         }
         self.cached_front = None;
+        self.has_empty_refresh = false;
         if !self.uploads.is_empty() || self.upload_bytes != 0 {
             ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
             ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
@@ -5100,6 +5103,7 @@ impl Deferred {
     /// Appends a `Step::Refresh` step without adding it to `non_refreshes`.
     fn push_refresh(&mut self, shadow: std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         self.cached_front = None;
+        self.has_empty_refresh |= len == 0;
         self.copies.push(Step::Refresh(shadow, address, len));
         #[cfg(feature = "diagnostics")]
         {
@@ -5122,6 +5126,32 @@ impl Deferred {
             if self.non_refreshes.last().copied() != Some(idx) {
                 self.non_refreshes.push(idx);
             }
+        }
+    }
+
+    fn prepare_front(&mut self, textures: bool) {
+        let reads = self.copies.len() - self.non_refreshes.len();
+        // A raw source retains its position as a u32 until the later Arc lookup.
+        // Sorted, unique non-refresh indices can start at `reads` only if they fill the suffix.
+        let prefix = reads >= 128
+            && u32::try_from(self.copies.len()).is_ok()
+            && !self.has_empty_refresh
+            && self.non_refreshes.first().is_none_or(|&first| first == reads)
+            && self.copies[reads..].iter().all(|step| matches!(step, Step::GpuWrite(..)));
+        self.cached_front = Some(if prefix {
+            StoredFront::ReadPrefix(reads)
+        } else {
+            StoredFront::Folded(fold_structural_front(&self.copies, textures))
+        });
+    }
+
+    fn folded_front(&mut self, textures: bool) -> &ListFront {
+        if !matches!(self.cached_front, Some(StoredFront::Folded(_))) {
+            self.cached_front = Some(StoredFront::Folded(fold_structural_front(&self.copies, textures)));
+        }
+        match self.cached_front.as_ref() {
+            Some(StoredFront::Folded(front)) => front,
+            _ => unreachable!("front was just materialized"),
         }
     }
 }
@@ -10246,10 +10276,10 @@ impl HostList {
         let step_weight = {
             let mut deferred = self.deferred();
             let weight = (deferred.copies.len() as u32).saturating_add(1);
-            // `CPU-03`: pre-fold structural `ListFront` off `victory-submit`
-            // on the recording thread whenever no async `coming` refreshes remain.
+            // Prepare the immutable front on the recording thread. With an outstanding
+            // asynchronous heap pass the final order is known only after its splice.
             if !self.has_coming() && deferred.cached_front.is_none() && !deferred.copies.is_empty() {
-                deferred.cached_front = Some(fold_structural_front(&deferred.copies, wide_textures()));
+                deferred.prepare_front(wide_textures());
             }
             weight
         };
@@ -10308,19 +10338,21 @@ impl HostList {
                 deferred.refresh_count += inserted as u64;
                 deferred.refresh_bytes += found.iter().map(|(_, from, to)| *to - *from).sum::<u64>();
             }
-            deferred
-                .copies
-                .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
+            let mut has_empty = false;
+            deferred.copies.splice(at..at, found.into_iter().map(|(shadow, from, to)| {
+                has_empty |= from == to;
+                Step::Refresh(shadow, from as usize, (to - from) as usize)
+            }));
+            deferred.has_empty_refresh |= has_empty;
             for idx in &mut deferred.non_refreshes {
                 if *idx >= at {
                     *idx += inserted;
                 }
             }
         }
-        // `CPU-03`: pre-fold structural `ListFront` before `submitted.lock()`
-        // so `plan_and_join_fronts` borrows it directly without rescanning steps.
+        // Choose the front representation only after the insertion fixed the final step order.
         if !deferred.copies.is_empty() {
-            deferred.cached_front = Some(fold_structural_front(&deferred.copies, wide_textures()));
+            deferred.prepare_front(wide_textures());
         } else {
             deferred.cached_front = None;
         }
@@ -12579,6 +12611,12 @@ struct ListFront {
     textures: Vec<std::sync::Arc<crate::texture::Staging>>,
 }
 
+enum StoredFront {
+    Folded(ListFront),
+    /// Positive Refresh entries followed exclusively by GpuWrite entries.
+    ReadPrefix(usize),
+}
+
 /// Verified-clean span skipped in `plan_and_join_fronts` without cloning `Arc<Shadow>`,
 /// re-validated after `watch::ask_once` in `refresh_front_prepared`.
 #[derive(Clone, Copy)]
@@ -12787,15 +12825,9 @@ fn fold_structural_front(steps: &[Step], textures: bool) -> ListFront {
     })
 }
 
-/// Ensures `list.deferred().cached_front` is populated and passes a borrowed
-/// `&ListFront` to `f` without cloning `Arc<Shadow>`s or re-walking `Step`s.
+/// Borrows the reusable front, materializing it on a single submission or after raw use.
 fn with_list_front<R>(list: &HostList, textures: bool, f: impl FnOnce(&ListFront) -> R) -> R {
-    let mut deferred = list.deferred();
-    if deferred.cached_front.is_none() {
-        let front = fold_structural_front(&deferred.copies, textures);
-        deferred.cached_front = Some(front);
-    }
-    f(deferred.cached_front.as_ref().unwrap())
+    f(list.deferred().folded_front(textures))
 }
 
 /// Merges pre-folded structural [`ListFront`]s for `runs` and evaluates
@@ -12873,6 +12905,11 @@ fn plan_and_join_fronts(
             )
         });
     }
+    #[derive(Clone, Copy)]
+    enum CloneSource {
+        Folded(u32),
+        Step(u32),
+    }
     struct MergedCopy {
         key: usize,
         front_from: usize,
@@ -12884,7 +12921,7 @@ fn plan_and_join_fronts(
         has_shadow: bool,
         shadow_id: u64,
         source_run: u32,
-        source_copy: u32,
+        source_copy: CloneSource,
         asked_ahead: bool,
         writes_pending: bool,
         written: bool,
@@ -12906,78 +12943,109 @@ fn plan_and_join_fronts(
                 part += 1;
             }
             let bit = run_bit(n);
-            with_list_front(list, textures, |front| {
-                if front.has_title_writes {
-                    has_title_writes = true;
+            let mut include = |key: usize,
+                               source: CloneSource,
+                               shadow: Option<&std::sync::Arc<crate::shadow::Shadow>>,
+                               pre: (usize, usize),
+                               all: (usize, usize),
+                               written: bool| {
+                let i = *at.entry(key).or_insert_with(|| {
+                    merged.push(MergedCopy {
+                        key,
+                        front_from: usize::MAX,
+                        front_to: 0,
+                        given: 0,
+                        all_from: usize::MAX,
+                        all_to: 0,
+                        runs_mask: 0,
+                        has_shadow: false,
+                        shadow_id: 0,
+                        source_run: 0,
+                        source_copy: source,
+                        asked_ahead: false,
+                        writes_pending: false,
+                        written: false,
+                        unwatched: false,
+                        in_place: false,
+                    });
+                    merged.len() - 1
+                });
+                let m = &mut merged[i];
+                if !m.has_shadow
+                    && let Some(shadow) = shadow
+                {
+                    m.has_shadow = true;
+                    m.shadow_id = shadow.id();
+                    m.source_run = n as u32;
+                    m.source_copy = source;
+                    m.asked_ahead = shadow.asked_ahead();
+                    m.writes_pending = shadow.writes_pending();
+                    m.written = shadow.written();
+                    m.unwatched = shadow.unwatched();
+                    m.in_place = shadow.in_place();
                 }
+                let mut covered = true;
+                if pre.0 < pre.1 {
+                    if m.given != part {
+                        (m.front_from, m.front_to) = (m.front_from.min(pre.0), m.front_to.max(pre.1));
+                        m.runs_mask = if m.runs_mask == u64::MAX || bit == u64::MAX {
+                            u64::MAX
+                        } else {
+                            m.runs_mask | bit
+                        };
+                    } else {
+                        covered = false;
+                    }
+                }
+                if written {
+                    m.given = part;
+                }
+                if all.0 < all.1 {
+                    (m.all_from, m.all_to) = (m.all_from.min(all.0), m.all_to.max(all.1));
+                }
+                covered
+            };
+            let mut deferred = list.deferred();
+            let mut all_covered = true;
+            if let Some(StoredFront::ReadPrefix(reads)) = deferred.cached_front {
+                // A later occurrence of this same list must materialize its reusable front.
+                // The original Step positions stay valid in either representation.
+                deferred.cached_front = None;
+                for (index, step) in deferred.copies[..reads].iter().enumerate() {
+                    let Step::Refresh(shadow, from, len) = step else { unreachable!("checked refresh prefix") };
+                    let range = (*from, *from + *len);
+                    all_covered &= include(
+                        std::sync::Arc::as_ptr(shadow) as usize, CloneSource::Step(index as u32),
+                        Some(shadow), range, range, false,
+                    );
+                }
+                for step in &deferred.copies[reads..] {
+                    let Step::GpuWrite(shadow, ..) = step else { unreachable!("checked GPU-write suffix") };
+                    // A write-only touch has no Arc source for front metadata.
+                    include(std::sync::Arc::as_ptr(shadow) as usize, CloneSource::Step(0), None, (0, 0), (0, 0), true);
+                }
+            } else {
+                let front = deferred.folded_front(textures);
+                has_title_writes |= front.has_title_writes;
                 if textures {
                     all_textures.extend(front.textures.iter().cloned());
                 }
-                let mut all_covered = !front.has_post_write_refresh;
-                for (ci, c) in front.copies.iter().enumerate() {
-                    let i = *at.entry(c.key).or_insert_with(|| {
-                        merged.push(MergedCopy {
-                            key: c.key,
-                            front_from: usize::MAX,
-                            front_to: 0,
-                            given: 0,
-                            all_from: usize::MAX,
-                            all_to: 0,
-                            runs_mask: 0,
-                            has_shadow: false,
-                            shadow_id: 0,
-                            source_run: 0,
-                            source_copy: 0,
-                            asked_ahead: false,
-                            writes_pending: false,
-                            written: false,
-                            unwatched: false,
-                            in_place: false,
-                        });
-                        merged.len() - 1
-                    });
-                    let m = &mut merged[i];
-                    if !m.has_shadow
-                        && let Some(shadow) = c.shadow.as_ref()
-                    {
-                        m.has_shadow = true;
-                        m.shadow_id = shadow.id();
-                        m.source_run = n as u32;
-                        m.source_copy = ci as u32;
-                        m.asked_ahead = shadow.asked_ahead();
-                        m.writes_pending = shadow.writes_pending();
-                        m.written = shadow.written();
-                        m.unwatched = shadow.unwatched();
-                        m.in_place = shadow.in_place();
-                    }
-                    if c.pre_from < c.pre_to {
-                        if m.given != part {
-                            (m.front_from, m.front_to) = (m.front_from.min(c.pre_from), m.front_to.max(c.pre_to));
-                            m.runs_mask = if m.runs_mask == u64::MAX || bit == u64::MAX {
-                                u64::MAX
-                            } else {
-                                m.runs_mask | bit
-                            };
-                        } else {
-                            all_covered = false;
-                        }
-                    }
-                    if c.written {
-                        m.given = part;
-                    }
-                    if c.all_from < c.all_to {
-                        (m.all_from, m.all_to) = (m.all_from.min(c.all_from), m.all_to.max(c.all_to));
-                    }
+                all_covered = !front.has_post_write_refresh;
+                for (index, c) in front.copies.iter().enumerate() {
+                    all_covered &= include(
+                        c.key, CloneSource::Folded(index as u32), c.shadow.as_ref(),
+                        (c.pre_from, c.pre_to), (c.all_from, c.all_to), c.written,
+                    );
                 }
-                covered.push(all_covered);
-            });
+            }
+            covered.push(all_covered);
         }
         let mut spans = Vec::new();
         let mut skipped = Vec::new();
         let mut ask_ranges = Vec::with_capacity(merged.len());
         let mut stale_spans = Vec::new();
         // Collect only the uncached/dirty/stale entries that actually need an `Arc<Shadow>` clone.
-        let mut need_clone: Vec<(u32, u32, usize, bool, bool)> = Vec::new();
+        let mut need_clone: Vec<(u32, CloneSource, usize, bool, bool)> = Vec::new();
         for (mi, m) in merged.iter().enumerate() {
             if !m.has_shadow {
                 continue;
@@ -13032,22 +13100,33 @@ fn plan_and_join_fronts(
                 while pos < need_clone.len() && need_clone[pos].0 as usize == run_idx {
                     pos += 1;
                 }
-                with_list_front(runs[run_idx], textures, |front| {
-                    for &(_, copy_idx, mi, need_front, has_stale) in &need_clone[group_start..pos] {
-                        let Some(shadow) = front.copies[copy_idx as usize].shadow.as_ref() else {
-                            continue;
-                        };
-                        let m = &merged[mi];
-                        if need_front && has_stale {
-                            stale_spans.push((shadow.clone(), m.all_from, m.all_to));
-                            spans.push((shadow.clone(), m.front_from, m.front_to));
-                        } else if need_front {
-                            spans.push((shadow.clone(), m.front_from, m.front_to));
-                        } else if has_stale {
-                            stale_spans.push((shadow.clone(), m.all_from, m.all_to));
+                let deferred = runs[run_idx].deferred();
+                for &(_, source, mi, need_front, has_stale) in &need_clone[group_start..pos] {
+                    let shadow = match source {
+                        CloneSource::Step(i) => {
+                            let Step::Refresh(shadow, ..) = &deferred.copies[i as usize] else {
+                                unreachable!("only a refresh supplies the source Arc")
+                            };
+                            shadow
                         }
+                        CloneSource::Folded(i) => {
+                            let Some(StoredFront::Folded(front)) = &deferred.cached_front else {
+                                unreachable!("a materialized front is retained until the list changes")
+                            };
+                            let Some(shadow) = front.copies[i as usize].shadow.as_ref() else { continue };
+                            shadow
+                        }
+                    };
+                    let m = &merged[mi];
+                    if need_front && has_stale {
+                        stale_spans.push((shadow.clone(), m.all_from, m.all_to));
+                        spans.push((shadow.clone(), m.front_from, m.front_to));
+                    } else if need_front {
+                        spans.push((shadow.clone(), m.front_from, m.front_to));
+                    } else if has_stale {
+                        stale_spans.push((shadow.clone(), m.all_from, m.all_to));
                     }
-                });
+                }
             }
         }
         (
