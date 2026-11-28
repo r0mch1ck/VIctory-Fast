@@ -11,8 +11,8 @@
 //! Submitted requests of every queue run on one pool of workers, as the
 //! console's hardware runs them: in parallel, started in queue order,
 //! queues served by weighted round robin over their priorities (about 10x
-//! per level, counted in bytes), with at most the staging buffer's worth of
-//! compressed source in flight. Each request reads its source (a file or
+//! per level, counted in bytes). They share a staging budget for in-flight
+//! request buffers. Each request reads its source (a file or
 //! memory), inflates zlib data and/or unpacks BCPack data, and writes the
 //! destination (an address, or physical pages). Completion is what stays
 //! in order: a status entry is written once every request enqueued before
@@ -1333,16 +1333,25 @@ impl Lane {
     }
 }
 
-/// Staging bytes a request holds while it runs: what it buffers between
-/// the file and the destination. Raw reads go straight to their
-/// destination, memory sources need none (as on the console).
+/// Payload bytes reserved from admission through completion. A page list can
+/// change before execution, so reserve the output bounce even when a worker
+/// eventually writes directly through a contiguous window. Codec workspace,
+/// GPU resources and idle buffer capacity have separate lifetimes.
 fn staging_bytes(request: &Request) -> u64 {
-    let buffered = request.options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
-    if buffered && request.options & MEMORY_SOURCE == 0 {
-        u64::from(request.source_size)
-    } else {
-        0
+    let options = request.options;
+    let compressed = options & (ZLIB | BCPACK) != 0;
+    let mut bytes = 0;
+    if compressed && options & MEMORY_SOURCE == 0 {
+        bytes += u64::from(request.source_size);
     }
+    if options & ZLIB != 0 && options & BCPACK != 0 {
+        bytes += u64::from(request.intermediate_size);
+    }
+    if options & PAGE_DESTINATION != 0 {
+        let output = if compressed { request.destination_size } else { request.source_size };
+        bytes += u64::from(output);
+    }
+    bytes
 }
 
 /// Ends a queue: what was not started is dropped, and this waits for the
@@ -2844,6 +2853,78 @@ mod tests {
         assert!(l.start().is_none());
         l.finish(&second, Ok(()));
         assert!(l.start().is_some());
+    }
+
+    #[test]
+    fn staging_reserves_buffers_for_each_source_codec_and_destination() {
+        let bc4 = 4 << 1;
+        let both = ZLIB | bc4;
+        let mut r = request(0, std::ptr::null_mut(), 40, std::ptr::null(), 0, 10);
+        r.intermediate_size = 20;
+        for (options, file, memory) in [
+            (0, 0, 0),
+            (PAGE_DESTINATION, 10, 10),
+            (ZLIB, 10, 0),
+            (bc4, 10, 0),
+            (both, 30, 20),
+            (ZLIB | PAGE_DESTINATION, 50, 40),
+            (bc4 | PAGE_DESTINATION, 50, 40),
+            (both | PAGE_DESTINATION, 70, 60),
+        ] {
+            r.options = options;
+            assert_eq!(staging_bytes(&r), file, "file, options {options:#x}");
+            r.options |= MEMORY_SOURCE;
+            assert_eq!(staging_bytes(&r), memory, "memory, options {options:#x}");
+        }
+        r.options = both | PAGE_DESTINATION;
+        (r.source_size, r.intermediate_size, r.destination_size) = (u32::MAX, u32::MAX, u32::MAX);
+        assert_eq!(staging_bytes(&r), 3 * u64::from(u32::MAX));
+    }
+
+    #[test]
+    fn staging_limits_parallel_two_stage_memory_reads() {
+        const CHUNK: u32 = 32 << 20;
+        let mut l = lanes(2 * u64::from(CHUNK));
+        let mut lane = Lane::new(0, 64);
+        let options = ZLIB | (4 << 1) | MEMORY_SOURCE;
+        let mut r = request(options, std::ptr::null_mut(), 64, std::ptr::null(), 0, 16);
+        r.intermediate_size = CHUNK;
+        for _ in 0..8 {
+            lane.unsubmitted.push(Command::Read(Read { request: r, note: Note::default() }));
+        }
+        l.lanes.insert(0, lane);
+        l.submit(0, false);
+
+        let started: Vec<_> = std::iter::from_fn(|| l.start()).collect();
+        assert_eq!(started.len(), 2, "two 32 MiB payloads fit the 64 MiB limit");
+        l.finish(&started[0], Ok(()));
+        assert!(l.start().is_some(), "one completion admits one more request");
+        assert!(l.start().is_none());
+    }
+
+    #[test]
+    fn staging_oversized_decode_releases_its_reservation_on_error() {
+        let mut l = lanes(100);
+        let mut lane = Lane::new(0, 64);
+        let options = ZLIB | (4 << 1) | MEMORY_SOURCE;
+        let mut r = request(options, std::ptr::null_mut(), 10, std::ptr::null(), 0, 5);
+        r.intermediate_size = 120;
+        lane.unsubmitted.push(Command::Read(Read { request: r, note: Note::default() }));
+        l.lanes.insert(0, lane);
+        l.lanes.insert(1, Lane::new(0, 64));
+        l.submit(0, false);
+        read(&mut l, 1, ZLIB, 10);
+        l.submit(1, false);
+
+        let big = l.start().expect("a single request may exceed the limit");
+        assert!(l.start().is_none(), "the second queue must wait for staging");
+        assert_eq!((big.lane, big.staging, l.staged), (0, 120, 120));
+        l.finish(&big, Err(INVALID_DATA));
+        assert_eq!(l.staged, 0);
+        let small = l.start().expect("the second queue can now run");
+        assert_eq!((small.lane, small.staging, l.staged), (1, 10, 10));
+        l.finish(&small, Ok(()));
+        assert_eq!(l.staged, 0);
     }
 
     #[test]
