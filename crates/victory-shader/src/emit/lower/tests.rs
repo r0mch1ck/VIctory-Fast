@@ -1388,6 +1388,7 @@
         let inputs = ResolvedRayInputs {
             rq,
             rq_opaque: None,
+            two_pass_early_fields: None,
             tlas,
             active_ray: None,
             origin: [zero, zero, zero],
@@ -1398,6 +1399,7 @@
             ray_flags: None,
             group_const_flags: flags,
             group_opaque_const_flags: 0,
+            fbt_split_mask: 0,
             init_min_front_t: None,
             anyhit_inits: vec![],
             anyhit_entry_dxil: Some(ah_head),
@@ -1445,6 +1447,217 @@
             v.validate(&mut dxbc)
                 .expect("CSE'd CandidateTriangleRayT DXIL must pass dxil.dll validation");
         }
+    }
+
+    #[test]
+    fn committed_status_and_cand_bary_deduplicate_along_dominator_chain() {
+        use super::super::rayquery_lift::{CandidateInput, RayMetaKind, ray_flag};
+        use super::Lower;
+        use std::collections::HashMap;
+
+        let code: Vec<u8> = [S_ENDPGM].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Cs(ComputeIo {
+                threads: [8, 8, 1],
+                rsrc2: 0,
+            }),
+            code,
+        };
+        let prog = ir::build(&native.code, false, 8).unwrap();
+        let st = structure::structure(&prog).unwrap();
+        let io_info = io::raise(&prog, &native).unwrap();
+        let res = resource::track(&prog, &native.layout, native.stage, Some(&st)).unwrap();
+        let parts = Parts {
+            p: &prog,
+            st: &st,
+            io: &io_info,
+            res: &res,
+            native: &native,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        };
+        let bad = HashMap::new();
+        let mut lower = Lower::new(&parts, &bad);
+
+        let entry = lower.s.entry;
+        let dom_blk = lower.s.m.new_block();
+        let child_blk = lower.s.m.new_block();
+        let rq = lower.s.allocate_ray_query(entry, ray_flag::CULL_OPAQUE);
+        let q1 = lower.s.allocate_ray_query(entry, ray_flag::CULL_NON_OPAQUE);
+
+        // Simulate IR dominator chain: 0 -> 1 -> 2 (all in the same AnyHit body for bary test).
+        lower.idom = vec![0, 0, 1];
+        lower.ray_anyhit_blocks.insert(1, 0);
+        lower.ray_anyhit_blocks.insert(2, 0);
+        lower.ray_group_entries = vec![std::collections::HashSet::new()];
+
+        // 1) Dominating-block `CandidateTriangleBarycentrics` dedup: block 2 reuses block 1's query.
+        lower.cur_ir = 1;
+        lower.cur = dom_blk;
+        let b1 = lower.materialize_cand_input(dom_blk, entry, rq, CandidateInput::Bary(0));
+        lower.cur_ir = 2;
+        lower.cur = child_blk;
+        let b2 = lower.materialize_cand_input(child_blk, entry, rq, CandidateInput::Bary(0));
+        assert_eq!(
+            b1, b2,
+            "CandidateTriangleBarycentrics in dominated IR block must reuse dominating query"
+        );
+
+        // 2) `CommittedStatus` dedup: calling `committed_two_pass_preds` in block 1 and dominated
+        //    block 2 returns the exact same cached `(use_q2, use_q1)` SSA values.
+        lower.cur_ir = 1;
+        lower.cur = dom_blk;
+        let p1 = lower.committed_two_pass_preds((1, 0), 0, rq, q1);
+        let p1_again = lower.committed_two_pass_preds((1, 1), 0, rq, q1);
+        assert_eq!(p1, p1_again, "same-block CommittedStatus must be cached");
+        lower.cur_ir = 2;
+        lower.cur = child_blk;
+        let p2 = lower.committed_two_pass_preds((2, 0), 0, rq, q1);
+        assert_eq!(p1, p2, "dominated-block CommittedStatus must reuse cached predicates");
+
+        // 3) `committed_meta_cache` lookup reuses same/dominating block metadata queries.
+        let fake_val = vec![lower.s.m.i32(42)];
+        lower
+            .committed_meta_cache
+            .insert((0, 1, RayMetaKind::GeometryIndexShl8, 1), fake_val.clone());
+        assert_eq!(
+            lower.lookup_committed_meta(0, 2, RayMetaKind::GeometryIndexShl8, 1),
+            Some(fake_val),
+            "dominated-block committed metadata query must hit cache"
+        );
+    }
+
+    #[test]
+    fn vgpr_diet_suppresses_anyhit_handle_hoisting_and_sinks_ray_t_to_lca() {
+        use super::super::rayquery_lift::{AnyHitInfo, CandidateInput};
+        use super::{Lower, TEST_NATIVE_RT_NO_HOIST_ANYHIT};
+        use crate::ir::{Block, Exit, Inst, Program, Reg, Value};
+        use std::collections::HashMap;
+
+        // 1) Verify `VICTORY_NATIVE_RT_NO_HOIST_ANYHIT` toggles `host_settings()` & fingerprint.
+        let prev = TEST_NATIVE_RT_NO_HOIST_ANYHIT.replace(Some(true));
+        let hs_on = super::host_settings();
+        let fp_on = super::super::translation_fingerprint();
+        TEST_NATIVE_RT_NO_HOIST_ANYHIT.set(Some(false));
+        let hs_off = super::host_settings();
+        let fp_off = super::super::translation_fingerprint();
+        assert_ne!(hs_on, hs_off, "VICTORY_NATIVE_RT_NO_HOIST_ANYHIT must update host_settings()");
+        assert_ne!(fp_on, fp_off, "VICTORY_NATIVE_RT_NO_HOIST_ANYHIT must update translation_fingerprint()");
+
+        // 2) Verify `skip_hoist_in_anyhit` suppresses hoisting inside `AnyHit` bodies when ON.
+        let code: Vec<u8> = [S_ENDPGM].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Cs(ComputeIo {
+                threads: [8, 8, 1],
+                rsrc2: 0,
+            }),
+            code,
+        };
+        let prog = ir::build(&native.code, false, 8).unwrap();
+        let st = structure::structure(&prog).unwrap();
+        let io_info = io::raise(&prog, &native).unwrap();
+        let res = resource::track(&prog, &native.layout, native.stage, Some(&st)).unwrap();
+        let parts = Parts {
+            p: &prog,
+            st: &st,
+            io: &io_info,
+            res: &res,
+            native: &native,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        };
+        let bad = HashMap::new();
+        let mut lower = Lower::new(&parts, &bad);
+        lower.has_anyhit_loop = true;
+        lower.ray_anyhit_blocks.insert(2, 0);
+        lower.cur_ir = 2;
+
+        TEST_NATIVE_RT_NO_HOIST_ANYHIT.set(Some(true));
+        assert!(
+            lower.skip_hoist_in_anyhit(),
+            "inside AnyHit body with VICTORY_NATIVE_RT_NO_HOIST_ANYHIT=1, hoisting must be suppressed"
+        );
+        lower.cur_ir = 0;
+        assert!(
+            !lower.skip_hoist_in_anyhit(),
+            "outside AnyHit body, descriptor hoisting stays active"
+        );
+        lower.cur_ir = 2;
+        TEST_NATIVE_RT_NO_HOIST_ANYHIT.set(Some(false));
+        assert!(
+            !lower.skip_hoist_in_anyhit(),
+            "VICTORY_NATIVE_RT_NO_HOIST_ANYHIT=0 re-enables handle hoisting inside AnyHit"
+        );
+        TEST_NATIVE_RT_NO_HOIST_ANYHIT.set(prev);
+
+        // 3) Verify `anyhit_ray_t_hoist_block` sinks `CandidateInput::RayT` to the cold branch's
+        //    LCA dominator block when `RayT` is only read in child blocks (3, 4) dominated by 2.
+        let m = crate::gfx10::decode(&S_ENDPGM.to_le_bytes()).unwrap().pop().unwrap();
+        let fields = m.fields(false);
+        let dummy_read = |v: Value| Inst {
+            machine: m.clone(),
+            fields: fields.clone(),
+            reads: vec![(Reg::V(0), v)],
+            writes: vec![],
+            wait: 0,
+        };
+        let ray_t_val = Value(99);
+        // AnyHit sub-CFG: 1 (entry) -> 2 (cold branch) -> {3, 4} (both read ray_t_val) -> 5 (tail).
+        let ah_prog = Program {
+            wave64: false,
+            vgprs: 8,
+            blocks: vec![
+                Block { offset: 0, preds: vec![], phis: vec![], insts: vec![], exit: Exit::Jump(1) },
+                Block { offset: 4, preds: vec![0], phis: vec![], insts: vec![], exit: Exit::Branch { taken: 2, not_taken: 5 } },
+                Block { offset: 8, preds: vec![1], phis: vec![], insts: vec![], exit: Exit::Branch { taken: 3, not_taken: 4 } },
+                Block { offset: 12, preds: vec![2], phis: vec![], insts: vec![dummy_read(ray_t_val)], exit: Exit::Jump(5) },
+                Block { offset: 16, preds: vec![2], phis: vec![], insts: vec![dummy_read(ray_t_val)], exit: Exit::Jump(5) },
+                Block { offset: 20, preds: vec![1, 3, 4], phis: vec![], insts: vec![], exit: Exit::End },
+            ],
+            inputs: vec![],
+        };
+        let order = ir::reverse_postorder(&ah_prog.blocks);
+        lower.rpo = vec![0; ah_prog.blocks.len()];
+        for (i, &b) in order.iter().enumerate() {
+            lower.rpo[b] = i;
+        }
+        lower.idom = ir::idoms(&ah_prog.blocks, &order, &lower.rpo);
+        let bridge_dxil = lower.s.m.new_block();
+        let cold_dxil = lower.s.m.new_block();
+        lower.block = vec![None, Some(lower.s.m.new_block()), Some(cold_dxil), Some(lower.s.m.new_block()), Some(lower.s.m.new_block()), Some(lower.s.m.new_block())];
+        let ah = AnyHitInfo {
+            opacity_block: 0,
+            entry_block: 1,
+            tail_block: 5,
+            body_blocks: vec![1, 2, 3, 4, 5],
+            skipped_tail_insts: vec![],
+            accept_mask: Value(1),
+            accept_invert: false,
+            accept_first_hit: false,
+            inputs: vec![(ray_t_val, CandidateInput::RayT)],
+            const_lane_atoms: vec![],
+            state_vars: vec![],
+            cand_meta_loads: vec![],
+        };
+        assert_eq!(
+            lower.anyhit_ray_t_hoist_block(&ah_prog, &ah, ray_t_val, bridge_dxil),
+            cold_dxil,
+            "RayT read only under cold branch (blocks 3 & 4) must sink to LCA block 2"
+        );
     }
 
     #[test]

@@ -38,6 +38,7 @@ mod lanes;
 mod signature;
 mod formats;
 mod settings;
+mod run;
 #[cfg(test)]
 mod tests;
 pub(super) use lanes::{
@@ -57,6 +58,9 @@ pub(super) use settings::{
 };
 #[cfg(test)]
 pub(super) use settings::{
+    test_native_rt_twopass_state, test_native_rt_fno_mode, test_native_rt_no_hoist_anyhit,
+    test_native_rt_fbt_split_mask, TEST_NATIVE_RT_TWOPASS_STATE, TEST_NATIVE_RT_FNO_MODE,
+    TEST_NATIVE_RT_NO_HOIST_ANYHIT, TEST_NATIVE_RT_FBT_SPLIT_MASK,
     test_fast_rcp, test_legacy_mul_opt, test_legacy_mul_plain, test_loop_limit_enabled,
     test_mesh_alloc_counts, test_narrow_barrier, test_rdna_fp16_opt, test_rdna_opt,
     test_rdna_valu_opt, test_rdna_wave32, TEST_FAST_RCP, TEST_HOST_WAVE, TEST_LEGACY_MUL_OPT,
@@ -391,12 +395,37 @@ struct Lower<'a> {
     ray_queries: Vec<V>,
     /// Optional Pass 1 opaque-only (`CULL_NON_OPAQUE`) `RayQuery` handle per `rq_group`.
     ray_queries_opaque: Vec<Option<V>>,
+    /// IR blocks belonging to a lifted `AnyHit` body, mapped to their `ray_loops` index.
+    ray_anyhit_blocks: HashMap<usize, usize>,
+    /// Speculative Pass 1 vs Pass 2 `i1` PHI per `ray_loops` index for `FORCE_NON_OPAQUE` `AnyHit`.
+    ray_anyhit_spec_phi: HashMap<usize, V>,
+    /// Cached candidate metadata loads per `(loop_idx, ir_block, kind, num_dwords)`.
+    cand_meta_cache: HashMap<(usize, usize, super::rayquery_lift::RayMetaKind, usize), Vec<V>>,
+    /// Entry IR blocks of lifted `RayLoop`s per `rq_group`, for dominance/invalidation checks.
+    ray_group_entries: Vec<HashSet<usize>>,
+    /// Unique `tlas_load` site per `rq_group` (when all loops in the group share one).
+    ray_group_tlas_load: Vec<Option<Site>>,
+    /// Per-`rq_group` `alloca i32` tracking the active `tlas_meta_base` when a group
+    /// merges multiple distinct TLASes (e.g. Near + Far) feeding `TriFetchBasis*`.
+    ray_group_tlas_slot: Vec<Option<V>>,
+    /// `tlas_load` site indexed by `ray_loops` index.
+    ray_loop_tlas_load: Vec<Site>,
+    /// Unique owning `ray_loops` index for post-loop `committed_meta_loads` sites.
+    ray_meta_owner: HashMap<Site, usize>,
+    /// Post-loop two-pass predicates and optional early-extracted Pass 1 fields per `ray_loops` index.
+    two_pass_post: HashMap<usize, (usize, super::rayquery_lift::TwoPassPost)>,
+    /// Cached `(CommittedStatus(rq) == 1, CommittedStatus(q1) == 1)` per `(rq_group, ir_block)`.
+    committed_status_cache: HashMap<(usize, usize), (V, V)>,
+    /// Cached post-loop `committed_meta_loads` per `(rq_group, ir_block, kind, num_dwords)`.
+    committed_meta_cache: HashMap<(usize, usize, super::rayquery_lift::RayMetaKind, usize), Vec<V>>,
     /// Lazy candidate triangle queries (`RayT`, `Bary`, `FrontFace`) materialized on demand,
     /// storing `(anyhit_bridge_blk, rq, ci)`.
     cand_inputs: HashMap<Value, (usize, V, super::rayquery_lift::CandidateInput)>,
     /// Cache of materialized lazy candidate queries keyed by `(emit_block, rq, ci)`.
     /// `CandidateInput::RayT` emits in `anyhit_bridge_blk` (once per `Proceed()` iteration).
     cand_cache: HashMap<(usize, V, super::rayquery_lift::CandidateInput), V>,
+    /// Dominating-IR-block cache for lazy candidate queries (`Bary`, `FrontFace`) within an `AnyHit` body.
+    cand_ir_cache: HashMap<(usize, V, super::rayquery_lift::CandidateInput), V>,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -935,8 +964,20 @@ impl<'a> Lower<'a> {
             has_anyhit_loop,
             ray_queries: Vec::new(),
             ray_queries_opaque: Vec::new(),
+            ray_anyhit_blocks: HashMap::new(),
+            ray_anyhit_spec_phi: HashMap::new(),
+            cand_meta_cache: HashMap::new(),
+            ray_group_entries: Vec::new(),
+            ray_group_tlas_load: Vec::new(),
+            ray_group_tlas_slot: Vec::new(),
+            ray_loop_tlas_load: Vec::new(),
+            ray_meta_owner: HashMap::new(),
+            two_pass_post: HashMap::new(),
+            committed_status_cache: HashMap::new(),
+            committed_meta_cache: HashMap::new(),
             cand_inputs: HashMap::new(),
             cand_cache: HashMap::new(),
+            cand_ir_cache: HashMap::new(),
         }
     }
 
@@ -1549,496 +1590,6 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.bin(c, Bin::Or, first, total))
     }
 
-    fn run(mut self) -> Result<Lowered, Stop> {
-        let p = self.x.p;
-        self.find_coherent();
-        if super::narrow_barrier_on() {
-            self.compute_barrier_modes();
-        }
-        self.halves_only = self.places_read_as_halves();
-        let ray_loops = std::mem::take(&mut self.ray_loops);
-        let ray_by_entry: HashMap<usize, usize> = ray_loops
-            .iter()
-            .enumerate()
-            .map(|(idx, rl)| (rl.entry_block, idx))
-            .collect();
-        self.tlas_root_loads = ray_loops
-            .iter()
-            .filter_map(|rl| rl.tlas_root_load)
-            .collect();
-        self.ray_meta_loads.clear();
-        let mut ray_skipped_insts: HashSet<Site> = self.dead_lds_writes.clone();
-        let mut ray_anyhit_tail: HashMap<usize, usize> = HashMap::new();
-        for (idx, rl) in ray_loops.iter().enumerate() {
-            for &(site, kind) in &rl.committed_meta_loads {
-                self.ray_meta_loads.insert(
-                    site,
-                    super::rayquery_lift::RayMetaLoad {
-                        loop_idx: rl.rq_group,
-                        candidate: false,
-                        kind,
-                    },
-                );
-            }
-            if let super::rayquery_lift::RayLoopKind::AnyHit(ah) = &rl.kind {
-                for &(site, kind) in &ah.cand_meta_loads {
-                    self.ray_meta_loads.insert(
-                        site,
-                        super::rayquery_lift::RayMetaLoad {
-                            loop_idx: rl.rq_group,
-                            candidate: true,
-                            kind,
-                        },
-                    );
-                }
-                for &ti in &ah.skipped_tail_insts {
-                    ray_skipped_insts.insert((ah.tail_block, ti));
-                }
-                ray_anyhit_tail.insert(ah.tail_block, idx);
-            }
-        }
-        let order = crate::ir::reverse_postorder(&p.blocks);
-        for (n, &b) in order.iter().enumerate() {
-            self.rpo[b] = n;
-        }
-        self.idom = crate::ir::idoms(&p.blocks, &order, &self.rpo);
-        for (n, &b) in order.iter().enumerate() {
-            if self.ray_skipped.contains(&b) {
-                continue;
-            }
-            self.block[b] = Some(if n == 0 {
-                self.s.entry
-            } else {
-                self.s.m.new_block()
-            });
-        }
-        // Loop headers count iterations (`LOOP_LIMIT`), except when explicitly
-        // disabled for profiling (`VICTORY_LOOP_LIMIT=0`) or when a natural
-        // single-latch loop has a provably monotonic constant-bounded induction
-        // variable whose maximum trip count stays within the stage limit.
-        if super::loop_limit_enabled() {
-            let stage_limit = self.stage_loop_limit();
-            let def_site: HashMap<Value, Site> = p
-                .blocks
-                .iter()
-                .enumerate()
-                .flat_map(|(b, blk)| {
-                    blk.insts.iter().enumerate().flat_map(move |(i, inst)| {
-                        inst.writes.iter().map(move |&(_, w)| (w, (b, i)))
-                    })
-                })
-                .collect();
-            for &b in &order {
-                if self.ray_skipped.contains(&b) || ray_by_entry.contains_key(&b) {
-                    continue;
-                }
-                let header = p.blocks[b]
-                    .preds
-                    .iter()
-                    .any(|&q| self.block[q].is_some() && self.rpo[b] <= self.rpo[q]);
-                if header && !self.is_provably_bounded_loop(b, stage_limit, &def_site) {
-                    let blk = self.block[b].expect("reachable");
-                    let phi = self.s.m.phi(blk, self.s.t.i32);
-                    self.counters.insert(b, (phi, Vec::new()));
-                }
-            }
-        }
-        self.cur = self.s.entry;
-        self.hoist_lds_inits();
-        self.find_sections();
-        self.inputs()?;
-        // A compute program that reads its group id x may run spread across
-        // z (`USER_DISPATCH_SPREAD`). Not a spilled one (the builder's
-        // stages, near the root signature's 64 dwords), nor one whose first
-        // block is a loop header (its counter sits in the entry block).
-        if self.x.native.stage == HwStage::Cs
-            && self.user_first() == 0
-            && !self.counters.contains_key(&order[0])
-            && self.x.io.inputs.iter().any(|&(_, i)| i == Input::GroupId(0))
-        {
-            self.cs_spread_prologue();
-            self.block[order[0]] = Some(self.cur);
-        }
-        if let Some(mesh) = self.s.mesh {
-            self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
-            self.block[order[0]] = Some(self.cur);
-        } else if self.x.native.stage == HwStage::Cs && crate::spill::is_spilled(self.x.native) {
-            self.dispatch_threads_prologue(&order);
-        }
-        // Pre-allocate one `RayQuery` handle per `rq_group` in the function entry block so every
-        // handle strictly dominates both in-loop any-hit blocks and shared post-loop metadata queries.
-        // Eligible closest-hit `AnyHit` groups also allocate a Pass 1 `CULL_NON_OPAQUE` handle.
-        self.ray_queries.clear();
-        self.ray_queries_opaque.clear();
-        let entry_dxil_blk = self.block[order[0]].expect("entry block");
-        let num_groups = ray_loops
-            .iter()
-            .map(|rl| rl.rq_group + 1)
-            .max()
-            .unwrap_or(0);
-        let mut group_flags: Vec<Option<u32>> = vec![None; num_groups];
-        let mut group_two_pass: Vec<bool> = vec![super::native_rt_two_pass(); num_groups];
-        for rl in &ray_loops {
-            let f = super::rayquery_lift::effective_const_ray_flags(rl).unwrap_or(0);
-            group_flags[rl.rq_group] = Some(match group_flags[rl.rq_group] {
-                Some(prev) => prev & f,
-                None => f,
-            });
-            group_two_pass[rl.rq_group] &= super::rayquery_lift::is_two_pass_eligible(rl);
-        }
-        let mut group_q2_flags: Vec<u32> = Vec::with_capacity(num_groups);
-        let mut group_q1_flags: Vec<u32> = Vec::with_capacity(num_groups);
-        for g in 0..num_groups {
-            let base_fl = group_flags[g].unwrap_or(0);
-            if group_flags[g].is_some() && group_two_pass[g] {
-                let q1_fl = base_fl | super::rayquery_lift::ray_flag::CULL_NON_OPAQUE;
-                let q2_fl = base_fl | super::rayquery_lift::ray_flag::CULL_OPAQUE;
-                self.ray_queries
-                    .push(self.s.allocate_ray_query(entry_dxil_blk, q2_fl));
-                self.ray_queries_opaque
-                    .push(Some(self.s.allocate_ray_query(entry_dxil_blk, q1_fl)));
-                group_q2_flags.push(q2_fl);
-                group_q1_flags.push(q1_fl);
-            } else {
-                self.ray_queries
-                    .push(self.s.allocate_ray_query(entry_dxil_blk, base_fl));
-                self.ray_queries_opaque.push(None);
-                group_q2_flags.push(base_fl);
-                group_q1_flags.push(0);
-            }
-        }
-        let mut pending_anyhits: HashMap<usize, super::rayquery_lift::PendingAnyHit> =
-            HashMap::new();
-        for &b in &order {
-            if self.ray_skipped.contains(&b) {
-                continue;
-            }
-            self.cur = self.block[b].expect("reachable");
-            self.cur_ir = b;
-            if let Some(&idx) = ray_by_entry.get(&b) {
-                let rl = &ray_loops[idx];
-                let offset = p.blocks[b].offset;
-                let resolve_ray_input =
-                    |this: &mut Self, inp: super::rayquery_lift::RayInput| -> Result<V, Stop> {
-                        match inp {
-                            super::rayquery_lift::RayInput::Const(k) => Ok(this.s.m.i32(k)),
-                            super::rayquery_lift::RayInput::Val(v)
-                            | super::rayquery_lift::RayInput::ShiftedMask(v) => {
-                                this.i32_of(v).map_err(|w| unsupported(offset, w))
-                            }
-                        }
-                    };
-                let tlas_src = Source::Loaded {
-                    load: rl.tlas_load,
-                    first: 0,
-                };
-                let tlas = self
-                    .handle(rl.tlas_load, &tlas_src, false, (16, 0))
-                    .map_err(|w| unsupported(offset, w))?;
-                let active_ray = if let Some(mask_val) = rl.active_ray_mask {
-                    match self.x.st.masks.get(&mask_val).copied() {
-                        Some(bm) if bm != Bool::TRUE => {
-                            Some(self.boolean(bm, self.cur).map_err(|w| unsupported(offset, w))?)
-                        }
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                let origin = [
-                    resolve_ray_input(&mut self, rl.origin[0])?,
-                    resolve_ray_input(&mut self, rl.origin[1])?,
-                    resolve_ray_input(&mut self, rl.origin[2])?,
-                ];
-                let t_min = match rl.t_min {
-                    Some(inp) => Some(resolve_ray_input(&mut self, inp)?),
-                    None => None,
-                };
-                let dir = [
-                    resolve_ray_input(&mut self, rl.dir[0])?,
-                    resolve_ray_input(&mut self, rl.dir[1])?,
-                    resolve_ray_input(&mut self, rl.dir[2])?,
-                ];
-                let t_max = resolve_ray_input(&mut self, rl.t_max)?;
-                let instance_mask = match rl.instance_mask {
-                    super::rayquery_lift::RayInput::Const(_) => None,
-                    super::rayquery_lift::RayInput::Val(v)
-                    | super::rayquery_lift::RayInput::ShiftedMask(v) => {
-                        Some(self.i32_of(v).map_err(|w| unsupported(offset, w))?)
-                    }
-                };
-                let ray_flags = match rl.ray_flags {
-                    super::rayquery_lift::RayInput::Const(_) => None,
-                    super::rayquery_lift::RayInput::Val(v)
-                    | super::rayquery_lift::RayInput::ShiftedMask(v) => {
-                        Some(self.i32_of(v).map_err(|w| unsupported(offset, w))?)
-                    }
-                };
-                let init_min_front_t = match rl.kind {
-                    super::rayquery_lift::RayLoopKind::FrontBackTrack { init_min_front_t } => {
-                        Some(resolve_ray_input(&mut self, init_min_front_t)?)
-                    }
-                    _ => None,
-                };
-                let mut anyhit_inits = Vec::new();
-                let mut anyhit_entry_dxil = None;
-                let mut fallbacks = HashMap::new();
-                if let super::rayquery_lift::RayLoopKind::AnyHit(ah) = &rl.kind {
-                    for sv in &ah.state_vars {
-                        anyhit_inits.push(resolve_ray_input(&mut self, sv.init)?);
-                    }
-                    anyhit_entry_dxil = Some(self.block[ah.entry_block].expect("anyhit entry"));
-                    for &(_, ci) in &ah.inputs {
-                        if let super::rayquery_lift::CandidateInput::CopyOf(pre) = ci
-                            && !fallbacks.contains_key(&pre)
-                            && let Ok(v) = self.i32_of(pre)
-                        {
-                            fallbacks.insert(pre, v);
-                        }
-                    }
-                }
-                for out in &rl.outputs {
-                    if let Some(fb) = out.fallback
-                        && !fallbacks.contains_key(&fb)
-                        && let Ok(v) = self.i32_of(fb)
-                    {
-                        fallbacks.insert(fb, v);
-                    }
-                    if let super::rayquery_lift::RayOutput::CopyOf(pre) = out.output
-                        && !fallbacks.contains_key(&pre)
-                        && let Ok(v) = self.i32_of(pre)
-                    {
-                        fallbacks.insert(pre, v);
-                    }
-                }
-                let inputs = super::rayquery_lift::ResolvedRayInputs {
-                    rq: self.ray_queries[rl.rq_group],
-                    rq_opaque: self.ray_queries_opaque[rl.rq_group],
-                    tlas,
-                    active_ray,
-                    origin,
-                    t_min,
-                    dir,
-                    t_max,
-                    instance_mask,
-                    ray_flags,
-                    group_const_flags: group_q2_flags[rl.rq_group],
-                    group_opaque_const_flags: group_q1_flags[rl.rq_group],
-                    init_min_front_t,
-                    anyhit_inits,
-                    anyhit_entry_dxil,
-                    fallbacks,
-                };
-                let exit_dxil = self.block[rl.exit_block].expect("lifted ray loop exit");
-                let emitted = super::rayquery_lift::emit_ray_loop(
-                    &mut self.s,
-                    self.cur,
-                    exit_dxil,
-                    rl,
-                    &inputs,
-                );
-                for (val, dxil_v) in emitted.outs {
-                    self.vals.insert(val, Val::I32(dxil_v));
-                }
-                self.tail[rl.exit_pred] = Some(emitted.tail);
-                if let super::rayquery_lift::RayLoopKind::AnyHit(ah) = &rl.kind
-                    && let Some(pending) = emitted.pending_anyhit
-                {
-                    let rq = self.ray_queries[rl.rq_group];
-                    for &(val_id, ci) in &ah.inputs {
-                        if matches!(
-                            ci,
-                            super::rayquery_lift::CandidateInput::RayT
-                                | super::rayquery_lift::CandidateInput::Bary(_)
-                                | super::rayquery_lift::CandidateInput::FrontFace
-                        ) {
-                            self.cand_inputs
-                                .insert(val_id, (pending.anyhit_bridge_blk, rq, ci));
-                        }
-                    }
-                    for &(atom_v, const_b) in &ah.const_lane_atoms {
-                        let bv = self.s.m.bool(const_b);
-                        self.lane_bits.insert(atom_v, bv);
-                    }
-                    self.tail[ah.opacity_block] = Some(pending.anyhit_bridge_blk);
-                    pending_anyhits.insert(idx, pending);
-                }
-                continue;
-            }
-            let preds: Vec<usize> = p.blocks[b]
-                .preds
-                .iter()
-                .copied()
-                .filter(|&q| self.block[q].is_some())
-                .collect();
-            self.exported[b] = !preds.is_empty() && preds.iter().all(|&q| self.exported_out(q));
-            for (i, phi) in p.blocks[b].phis.iter().enumerate() {
-                let val = match phi.reg {
-                    Reg::S(c) if c == EXEC || c == EXEC + 1 => Val::Missing("a lane mask"),
-                    _ if self.bad.contains_key(&phi.value) => Val::Missing(self.bad[&phi.value]),
-                    Reg::Scc => {
-                        let v = self.s.m.phi(self.cur, self.s.t.i1);
-                        self.data_phis.push((v, b, i));
-                        Val::Bit(v)
-                    }
-                    _ => {
-                        let v = self.s.m.phi(self.cur, self.s.t.i32);
-                        self.data_phis.push((v, b, i));
-                        Val::I32(v)
-                    }
-                };
-                self.vals.insert(phi.value, val);
-            }
-            if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].0) {
-                self.lds_meeting();
-            }
-            let mut i = 0;
-            while i < p.blocks[b].insts.len() {
-                if ray_skipped_insts.contains(&(b, i)) {
-                    i += 1;
-                    continue;
-                }
-                self.inst(b, i)?;
-                if self
-                    .mesh_alloc_plan
-                    .as_ref()
-                    .is_some_and(|plan| plan.block == b && plan.after_inst == Some(i))
-                    && let Some(mesh) = self.s.mesh
-                {
-                    let plan = self.mesh_alloc_plan.take().unwrap();
-                    self.emit_dynamic_mesh_counts(mesh, &plan.expr);
-                }
-                if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
-                    for j in i + 1..end {
-                        self.section_inst(b, j, i);
-                    }
-                    i = end;
-                    continue;
-                }
-                i += 1;
-            }
-            if self
-                .mesh_alloc_plan
-                .as_ref()
-                .is_some_and(|plan| plan.block == b && plan.after_inst.is_none())
-                && let Some(mesh) = self.s.mesh
-            {
-                let plan = self.mesh_alloc_plan.take().unwrap();
-                self.emit_dynamic_mesh_counts(mesh, &plan.expr);
-            }
-            self.mask_ok = self.mask_data == MaskData::Console;
-            if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].1) {
-                self.lds_meeting();
-            }
-            self.tail[b] = Some(self.cur);
-            if let Some(&loop_idx) = ray_anyhit_tail.get(&b) {
-                let super::rayquery_lift::RayLoopKind::AnyHit(ah) = &ray_loops[loop_idx].kind
-                else {
-                    unreachable!()
-                };
-                let pending = pending_anyhits
-                    .remove(&loop_idx)
-                    .expect("pending anyhit for tail");
-                let offset = p.blocks[b].offset;
-                let mut accept = match self.x.st.masks.get(&ah.accept_mask).copied() {
-                    Some(bm) => self.boolean(bm, self.cur).map_err(|w| unsupported(offset, w))?,
-                    None => self
-                        .lane_bits
-                        .get(&ah.accept_mask)
-                        .copied()
-                        .ok_or_else(|| unsupported(offset, "any-hit accept mask"))?,
-                };
-                if ah.accept_invert {
-                    let t = self.s.m.bool(true);
-                    accept = self.s.m.bin(self.cur, Bin::Xor, accept, t);
-                }
-                let mut next_vals = Vec::with_capacity(ah.state_vars.len());
-                for sv in &ah.state_vars {
-                    next_vals.push(self.i32_of(sv.next).map_err(|w| unsupported(offset, w))?);
-                }
-                let tail_blk = self.cur;
-                self.s
-                    .m
-                    .terminate(tail_blk, Term::CondBr(accept, pending.do_commit_blk, pending.latch_blk));
-                for k in 0..ah.state_vars.len() {
-                    let back_val = if let Some(cb) = pending.cand_check_blk {
-                        self.s.m.set_phi(
-                            pending.latch_phis[k],
-                            vec![
-                                (pending.state_phis[k], cb),
-                                (next_vals[k], tail_blk),
-                                (next_vals[k], pending.do_commit_blk),
-                            ],
-                        );
-                        pending.latch_phis[k]
-                    } else {
-                        next_vals[k]
-                    };
-                    self.s.m.set_phi(
-                        pending.state_phis[k],
-                        vec![
-                            (pending.init_vals[k], pending.start_blk),
-                            (back_val, pending.latch_blk),
-                        ],
-                    );
-                }
-                continue;
-            }
-            self.exit(b)?;
-        }
-        #[cfg(test)]
-        let loop_counters = self.counters.len() as u32;
-        self.fill_phis()?;
-        let user_data = self.user_reads.values().copied().collect();
-        self.s.samplers = self.samplers.len() as u32;
-        let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
-        let mut root_srvs: Vec<u8> = self.s.root_srvs.iter().map(|r| r.0).collect();
-        if self.needs_heap_buffers && !root_srvs.contains(&super::shader::SLOT_STRIDES) {
-            root_srvs.push(super::shader::SLOT_STRIDES);
-        }
-        let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
-        let half_views = std::mem::take(&mut self.half_views).into_iter().collect();
-        let cmp_samplers = self.s.cmp_samplers;
-        let wave_size = self.s.wave_size;
-        let has_anyhit_loop = self.has_anyhit_loop;
-        #[cfg(test)]
-        let lds_dwords = self.s.lds_dwords;
-        #[cfg(test)]
-        let uses_int64 = self.s.flags & flags::INT64 != 0;
-        Ok(Lowered {
-            wave_size,
-            has_anyhit_loop,
-            cmp_samplers,
-            root_cbvs,
-            root_srvs,
-            root_uavs,
-            half_views,
-            #[cfg(test)]
-            nonuniform_handles: self.s.nonuniform_handles,
-            #[cfg(test)]
-            stride_loads: self.strides.len() as u32,
-            #[cfg(test)]
-            loop_counters,
-            #[cfg(test)]
-            wave_ops: self.s.flags & flags::WAVE_OPS != 0,
-            #[cfg(test)]
-            barrier_modes: self.emitted_barriers,
-            #[cfg(test)]
-            dynamic_mesh_counts: self.mesh_counts.is_some(),
-            #[cfg(test)]
-            arcp_fdivs: self.arcp_fdivs,
-            #[cfg(test)]
-            collapsed_fdivs: self.collapsed_fdivs,
-            #[cfg(test)]
-            lds_dwords,
-            #[cfg(test)]
-            uses_int64,
-            dxil: self.s.finish(),
-            user_data,
-            samplers: self.samplers,
-        })
-    }
-
     fn exported_out(&self, b: usize) -> bool {
         self.exported[b] || self.has_done_export(b)
     }
@@ -2351,6 +1902,221 @@ impl<'a> Lower<'a> {
         Err("a value defined after its use")
     }
 
+    /// Computes the dominator-tree LCA of two IR blocks `a` and `b`.
+    fn dom_lca(&self, mut a: usize, mut b: usize) -> usize {
+        while a != b {
+            while self.rpo[a] > self.rpo[b] {
+                let p = self.idom[a];
+                if p == a || p == usize::MAX {
+                    return a;
+                }
+                a = p;
+            }
+            while self.rpo[b] > self.rpo[a] {
+                let p = self.idom[b];
+                if p == b || p == usize::MAX {
+                    return b;
+                }
+                b = p;
+            }
+        }
+        a
+    }
+
+    /// Picks the DXIL block to hoist `CandidateInput::RayT` into: the dominator-tree LCA
+    /// of its uses inside `ah.body_blocks` (so cold branches avoid querying `RayT` on
+    /// early-rejected candidates), falling back to `bridge_blk` when used in `ah.entry_block`
+    /// or across top-level siblings.
+    fn anyhit_ray_t_hoist_block(
+        &self,
+        p: &Program,
+        ah: &super::rayquery_lift::AnyHitInfo,
+        val_id: Value,
+        bridge_blk: usize,
+    ) -> usize {
+        let body_set: HashSet<usize> = ah.body_blocks.iter().copied().collect();
+        let skipped_tail: HashSet<usize> = ah.skipped_tail_insts.iter().copied().collect();
+        let mut lca: Option<usize> = None;
+        let mut add_use = |blk: usize| {
+            if !body_set.contains(&blk) {
+                return;
+            }
+            lca = Some(match lca {
+                None => blk,
+                Some(prev) => self.dom_lca(prev, blk),
+            });
+        };
+        for &b in &ah.body_blocks {
+            for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+                if b == ah.tail_block && skipped_tail.contains(&i) {
+                    continue;
+                }
+                if inst.reads.iter().any(|&(_, rv)| rv == val_id) {
+                    add_use(b);
+                }
+            }
+            for phi in &p.blocks[b].phis {
+                for (&pred, &arg) in p.blocks[b].preds.iter().zip(&phi.args) {
+                    if arg == val_id {
+                        add_use(pred);
+                    }
+                }
+            }
+        }
+        if ah.state_vars.iter().any(|sv| sv.next == val_id) {
+            add_use(ah.tail_block);
+        }
+        if let Some(ir_blk) = lca
+            && ir_blk != ah.entry_block
+            && body_set.contains(&ir_blk)
+            && let Some(dxil_blk) = self.block[ir_blk]
+        {
+            dxil_blk
+        } else {
+            bridge_blk
+        }
+    }
+
+    /// Looks up a previously emitted candidate metadata load in `cur_ir` or a strictly
+    /// dominating IR block within the same `AnyHit` body.
+    fn lookup_cand_meta(
+        &self,
+        loop_idx: usize,
+        cur_ir: usize,
+        kind: super::rayquery_lift::RayMetaKind,
+        n: usize,
+    ) -> Option<Vec<V>> {
+        let mut dom = cur_ir;
+        loop {
+            if let Some(vals) = self.cand_meta_cache.get(&(loop_idx, dom, kind, n)) {
+                return Some(vals.clone());
+            }
+            if dom >= self.idom.len() {
+                return None;
+            }
+            let parent = self.idom[dom];
+            if parent == dom
+                || parent == usize::MAX
+                || self.ray_anyhit_blocks.get(&parent) != Some(&loop_idx)
+            {
+                return None;
+            }
+            dom = parent;
+        }
+    }
+
+    /// Returns `true` when no lifted `RayLoop` in `rq_group` executes on any CFG path
+    /// from dominating IR block `from_ir` to `to_ir` (excluding `from_ir` itself).
+    fn no_group_trace_between(&self, rq_group: usize, from_ir: usize, to_ir: usize) -> bool {
+        if from_ir == to_ir {
+            return true;
+        }
+        let Some(entries) = self.ray_group_entries.get(rq_group) else {
+            return true;
+        };
+        if entries.is_empty() {
+            return true;
+        }
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut work = vec![to_ir];
+        seen.insert(to_ir);
+        while let Some(cur) = work.pop() {
+            if cur != from_ir && entries.contains(&cur) {
+                return false;
+            }
+            if cur == from_ir {
+                continue;
+            }
+            for &pred in &self.x.p.blocks[cur].preds {
+                if seen.insert(pred) {
+                    work.push(pred);
+                }
+            }
+        }
+        true
+    }
+
+    /// Looks up a previously emitted post-loop `committed_meta_load` in `cur_ir` or a
+    /// dominating IR block with no intervening trace in `rq_group`.
+    fn lookup_committed_meta(
+        &self,
+        rq_group: usize,
+        cur_ir: usize,
+        kind: super::rayquery_lift::RayMetaKind,
+        n: usize,
+    ) -> Option<Vec<V>> {
+        let mut dom = cur_ir;
+        loop {
+            if let Some(vals) = self.committed_meta_cache.get(&(rq_group, dom, kind, n)) {
+                if self.no_group_trace_between(rq_group, dom, cur_ir) {
+                    return Some(vals.clone());
+                }
+                return None;
+            }
+            if dom >= self.idom.len() {
+                return None;
+            }
+            let parent = self.idom[dom];
+            if parent == dom || parent == usize::MAX {
+                return None;
+            }
+            dom = parent;
+        }
+    }
+
+    /// Returns cached `(CommittedStatus(rq) == 1, CommittedStatus(q1) == 1)` for a two-pass
+    /// group at `cur_ir`, reusing either the owning loop's post-loop `TwoPassPost` or a
+    /// dominating block's cached status before querying `CommittedStatus` once in `self.cur`.
+    fn committed_two_pass_preds(
+        &mut self,
+        site: Site,
+        rq_group: usize,
+        rq: V,
+        q1: V,
+    ) -> (V, V) {
+        let cur_ir = site.0;
+        if let Some(&owner) = self.ray_meta_owner.get(&site)
+            && let Some((exit_blk, tp)) = self.two_pass_post.get(&owner)
+            && self.dominates(*exit_blk, cur_ir)
+            && self.no_group_trace_between(rq_group, *exit_blk, cur_ir)
+        {
+            return (tp.q2_hit, tp.q1_hit);
+        }
+        let mut dom = cur_ir;
+        loop {
+            if let Some(&preds) = self.committed_status_cache.get(&(rq_group, dom)) {
+                if self.no_group_trace_between(rq_group, dom, cur_ir) {
+                    return preds;
+                }
+                break;
+            }
+            if dom >= self.idom.len() {
+                break;
+            }
+            let parent = self.idom[dom];
+            if parent == dom || parent == usize::MAX {
+                break;
+            }
+            dom = parent;
+        }
+        let one = self.s.m.i32(1);
+        let s2 = self.s.ray_query_state_i32(
+            self.cur,
+            super::shader::rq_op::COMMITTED_STATUS,
+            rq,
+        );
+        let use_q2 = self.s.m.cmp(self.cur, pred::EQ, s2, one);
+        let s1 = self.s.ray_query_state_i32(
+            self.cur,
+            super::shader::rq_op::COMMITTED_STATUS,
+            q1,
+        );
+        let use_q1 = self.s.m.cmp(self.cur, pred::EQ, s1, one);
+        self.committed_status_cache
+            .insert((rq_group, cur_ir), (use_q2, use_q1));
+        (use_q2, use_q1)
+    }
+
     fn materialize_cand_input(
         &mut self,
         block: usize,
@@ -2368,8 +2134,37 @@ impl<'a> Lower<'a> {
         if let Some(&x) = self.cand_cache.get(&(emit_blk, rq, ci)) {
             return x;
         }
+        // For lazy per-block queries (`Bary`, `FrontFace`) inside an `AnyHit` sub-CFG, also
+        // reuse a value already materialized in a strictly dominating IR block of the same loop.
+        let cur_ir = self.cur_ir;
+        let in_anyhit = !matches!(ci, super::rayquery_lift::CandidateInput::RayT)
+            && block == self.cur
+            && self.ray_anyhit_blocks.contains_key(&cur_ir);
+        if in_anyhit {
+            let loop_idx = self.ray_anyhit_blocks[&cur_ir];
+            let mut dom = cur_ir;
+            loop {
+                if let Some(&x) = self.cand_ir_cache.get(&(dom, rq, ci)) {
+                    return x;
+                }
+                if dom >= self.idom.len() {
+                    break;
+                }
+                let parent = self.idom[dom];
+                if parent == dom
+                    || parent == usize::MAX
+                    || self.ray_anyhit_blocks.get(&parent) != Some(&loop_idx)
+                {
+                    break;
+                }
+                dom = parent;
+            }
+        }
         let x = super::rayquery_lift::emit_cand_input(&mut self.s, emit_blk, rq, ci);
         self.cand_cache.insert((emit_blk, rq, ci), x);
+        if in_anyhit {
+            self.cand_ir_cache.insert((cur_ir, rq, ci), x);
+        }
         x
     }
 
@@ -5870,80 +5665,271 @@ impl<'a> Lower<'a> {
         if let Some(&meta) = self.ray_meta_loads.get(&(b, i)) {
             let guard = self.guard(b, i).map_err(|w| unsupported(offset, w))?;
             let rq = self.ray_queries[meta.loop_idx];
-            let vals = if !meta.candidate
-                && meta.kind != super::rayquery_lift::RayMetaKind::BlasBaseZero
-                && let Some(q1) = self.ray_queries_opaque[meta.loop_idx]
-            {
-                let i32t = self.s.t.i32;
-                let n = inst.writes.len();
-                let orig = self.cur;
-                let b_q2 = self.s.m.new_block();
-                let b_q1_check = self.s.m.new_block();
-                let b_q1 = self.s.m.new_block();
-                let b_join = self.s.m.new_block();
-                let mut zero_edge: Option<usize> = None;
-                let check_blk = if let Some(g) = guard {
-                    let b_check = self.s.m.new_block();
-                    self.s.m.terminate(orig, Term::CondBr(g, b_check, b_join));
-                    zero_edge = Some(orig);
-                    b_check
+            let n = inst.writes.len();
+            let is_zero_meta = matches!(
+                meta.kind,
+                super::rayquery_lift::RayMetaKind::BlasBaseZero
+                    | super::rayquery_lift::RayMetaKind::TriFetchZero3
+            );
+            let tlas_meta_base = if matches!(
+                meta.kind,
+                super::rayquery_lift::RayMetaKind::TriFetchBasisT
+                    | super::rayquery_lift::RayMetaKind::TriFetchBasisB
+            ) {
+                let tlas_site = if meta.candidate {
+                    self.ray_anyhit_blocks
+                        .get(&b)
+                        .and_then(|&li| self.ray_loop_tlas_load.get(li).copied())
+                        .or_else(|| self.ray_group_tlas_load[meta.loop_idx])
                 } else {
-                    orig
+                    self.ray_meta_owner
+                        .get(&(b, i))
+                        .and_then(|&li| self.ray_loop_tlas_load.get(li).copied())
+                        .or_else(|| self.ray_group_tlas_load[meta.loop_idx])
                 };
-                let one = self.s.m.i32(1);
-                let s2 = self.s.ray_query_state_i32(
-                    check_blk,
-                    super::shader::rq_op::COMMITTED_STATUS,
-                    rq,
-                );
-                let use_q2 = self.s.m.cmp(check_blk, pred::EQ, s2, one);
-                self.s
-                    .m
-                    .terminate(check_blk, Term::CondBr(use_q2, b_q2, b_q1_check));
-
-                let v2 = super::rayquery_lift::emit_ray_meta_load(
-                    &mut self.s,
-                    b_q2,
-                    rq,
-                    false,
-                    meta.kind,
-                    n,
-                );
-                self.s.m.terminate(b_q2, Term::Br(b_join));
-
-                let s1 = self.s.ray_query_state_i32(
-                    b_q1_check,
-                    super::shader::rq_op::COMMITTED_STATUS,
-                    q1,
-                );
-                let use_q1 = self.s.m.cmp(b_q1_check, pred::EQ, s1, one);
-                self.s
-                    .m
-                    .terminate(b_q1_check, Term::CondBr(use_q1, b_q1, b_join));
-
-                let v1 = super::rayquery_lift::emit_ray_meta_load(
-                    &mut self.s,
-                    b_q1,
-                    q1,
-                    false,
-                    meta.kind,
-                    n,
-                );
-                self.s.m.terminate(b_q1, Term::Br(b_join));
-
-                let zero = self.s.m.i32(0);
-                let mut merged = Vec::with_capacity(n);
-                for k in 0..n {
-                    let phi = self.s.m.phi(b_join, i32t);
-                    let mut inc = vec![(v2[k], b_q2), (v1[k], b_q1), (zero, b_q1_check)];
-                    if let Some(ze) = zero_edge {
-                        inc.push((zero, ze));
-                    }
-                    self.s.m.set_phi(phi, inc);
-                    merged.push(phi);
+                if let Some(load) = tlas_site {
+                    let tlas_src = Source::Loaded { load, first: 0 };
+                    self.slot_word(&tlas_src, true)
+                        .map_err(|w| unsupported(offset, w))?
+                } else if let Some(slot_ptr) = self.ray_group_tlas_slot[meta.loop_idx] {
+                    Some(self.s.m.load(self.cur, slot_ptr))
+                } else {
+                    None
                 }
-                self.cur = b_join;
-                merged
+            } else {
+                None
+            };
+            let vals = if !meta.candidate && !is_zero_meta {
+                if let Some(cached) = self.lookup_committed_meta(meta.loop_idx, b, meta.kind, n) {
+                    cached
+                } else {
+                    let early = self.ray_meta_owner.get(&(b, i)).and_then(|&owner| {
+                        let (exit_blk, tp) = self.two_pass_post.get(&owner)?;
+                        let fields = tp.q1_fields.as_ref()?;
+                        if self.dominates(*exit_blk, b)
+                            && self.no_group_trace_between(meta.loop_idx, *exit_blk, b)
+                        {
+                            Some((tp.q2_hit, fields.clone()))
+                        } else {
+                            None
+                        }
+                    });
+                    let computed = if let Some((q2_hit, fields)) = early {
+                        let i32t = self.s.t.i32;
+                        let orig = self.cur;
+                        let b_q2 = self.s.m.new_block();
+                        let b_q1 = self.s.m.new_block();
+                        let b_join = self.s.m.new_block();
+                        let mut zero_edge: Option<usize> = None;
+                        let check_blk = if let Some(g) = guard {
+                            let b_check = self.s.m.new_block();
+                            self.s.m.terminate(orig, Term::CondBr(g, b_check, b_join));
+                            zero_edge = Some(orig);
+                            b_check
+                        } else {
+                            orig
+                        };
+                        self.s
+                            .m
+                            .terminate(check_blk, Term::CondBr(q2_hit, b_q2, b_q1));
+
+                        let v2 = super::rayquery_lift::emit_ray_meta_load(
+                            &mut self.s,
+                            b_q2,
+                            rq,
+                            false,
+                            meta.kind,
+                            n,
+                            tlas_meta_base,
+                        );
+                        self.s.m.terminate(b_q2, Term::Br(b_join));
+
+                        let v1 = super::rayquery_lift::resolve_early_q1_meta(
+                            &mut self.s,
+                            b_q1,
+                            &fields,
+                            meta.kind,
+                            n,
+                            tlas_meta_base,
+                        )
+                        .expect("early q1 field pre-extracted");
+                        self.s.m.terminate(b_q1, Term::Br(b_join));
+
+                        let zero = self.s.m.i32(0);
+                        let mut merged = Vec::with_capacity(n);
+                        for k in 0..n {
+                            let phi = self.s.m.phi(b_join, i32t);
+                            let mut inc = vec![(v2[k], b_q2), (v1[k], b_q1)];
+                            if let Some(ze) = zero_edge {
+                                inc.push((zero, ze));
+                            }
+                            self.s.m.set_phi(phi, inc);
+                            merged.push(phi);
+                        }
+                        self.cur = b_join;
+                        merged
+                    } else if let Some(q1) = self.ray_queries_opaque[meta.loop_idx] {
+                        // Reuse or emit `CommittedStatus` predicates once per block/dominator.
+                        let (use_q2, use_q1) =
+                            self.committed_two_pass_preds((b, i), meta.loop_idx, rq, q1);
+                        let i32t = self.s.t.i32;
+                        let orig = self.cur;
+                        let b_q2 = self.s.m.new_block();
+                        let b_q1_check = self.s.m.new_block();
+                        let b_q1 = self.s.m.new_block();
+                        let b_join = self.s.m.new_block();
+                        let mut zero_edge: Option<usize> = None;
+                        let check_blk = if let Some(g) = guard {
+                            let b_check = self.s.m.new_block();
+                            self.s.m.terminate(orig, Term::CondBr(g, b_check, b_join));
+                            zero_edge = Some(orig);
+                            b_check
+                        } else {
+                            orig
+                        };
+                        self.s
+                            .m
+                            .terminate(check_blk, Term::CondBr(use_q2, b_q2, b_q1_check));
+
+                        let v2 = super::rayquery_lift::emit_ray_meta_load(
+                            &mut self.s,
+                            b_q2,
+                            rq,
+                            false,
+                            meta.kind,
+                            n,
+                            tlas_meta_base,
+                        );
+                        self.s.m.terminate(b_q2, Term::Br(b_join));
+
+                        self.s
+                            .m
+                            .terminate(b_q1_check, Term::CondBr(use_q1, b_q1, b_join));
+
+                        let v1 = super::rayquery_lift::emit_ray_meta_load(
+                            &mut self.s,
+                            b_q1,
+                            q1,
+                            false,
+                            meta.kind,
+                            n,
+                            tlas_meta_base,
+                        );
+                        self.s.m.terminate(b_q1, Term::Br(b_join));
+
+                        let zero = self.s.m.i32(0);
+                        let mut merged = Vec::with_capacity(n);
+                        for k in 0..n {
+                            let phi = self.s.m.phi(b_join, i32t);
+                            let mut inc =
+                                vec![(v2[k], b_q2), (v1[k], b_q1), (zero, b_q1_check)];
+                            if let Some(ze) = zero_edge {
+                                inc.push((zero, ze));
+                            }
+                            self.s.m.set_phi(phi, inc);
+                            merged.push(phi);
+                        }
+                        self.cur = b_join;
+                        merged
+                    } else {
+                        super::rayquery_lift::emit_ray_meta_load(
+                            &mut self.s,
+                            self.cur,
+                            rq,
+                            false,
+                            meta.kind,
+                            n,
+                            tlas_meta_base,
+                        )
+                    };
+                    if guard.is_none() {
+                        self.committed_meta_cache
+                            .insert((meta.loop_idx, b, meta.kind, n), computed.clone());
+                    }
+                    computed
+                }
+            } else if meta.candidate && !is_zero_meta {
+                let ah_loop = self.ray_anyhit_blocks.get(&b).copied();
+                if let Some(loop_idx) = ah_loop
+                    && let Some(cached) = self.lookup_cand_meta(loop_idx, b, meta.kind, n)
+                {
+                    cached
+                } else {
+                    let computed = if let Some(loop_idx) = ah_loop
+                        && let Some(&spec_phi) = self.ray_anyhit_spec_phi.get(&loop_idx)
+                    {
+                        let i32t = self.s.t.i32;
+                        let orig = self.cur;
+                        let b_comm = self.s.m.new_block();
+                        let b_cand = self.s.m.new_block();
+                        let b_join = self.s.m.new_block();
+                        let mut zero_edge: Option<usize> = None;
+                        let check_blk = if let Some(g) = guard {
+                            let b_check = self.s.m.new_block();
+                            self.s.m.terminate(orig, Term::CondBr(g, b_check, b_join));
+                            zero_edge = Some(orig);
+                            b_check
+                        } else {
+                            orig
+                        };
+                        self.s
+                            .m
+                            .terminate(check_blk, Term::CondBr(spec_phi, b_comm, b_cand));
+
+                        let v_comm = super::rayquery_lift::emit_ray_meta_load(
+                            &mut self.s,
+                            b_comm,
+                            rq,
+                            false,
+                            meta.kind,
+                            n,
+                            tlas_meta_base,
+                        );
+                        self.s.m.terminate(b_comm, Term::Br(b_join));
+
+                        let v_cand = super::rayquery_lift::emit_ray_meta_load(
+                            &mut self.s,
+                            b_cand,
+                            rq,
+                            true,
+                            meta.kind,
+                            n,
+                            tlas_meta_base,
+                        );
+                        self.s.m.terminate(b_cand, Term::Br(b_join));
+
+                        let zero = self.s.m.i32(0);
+                        let mut merged = Vec::with_capacity(n);
+                        for k in 0..n {
+                            let phi = self.s.m.phi(b_join, i32t);
+                            let mut inc = vec![(v_comm[k], b_comm), (v_cand[k], b_cand)];
+                            if let Some(ze) = zero_edge {
+                                inc.push((zero, ze));
+                            }
+                            self.s.m.set_phi(phi, inc);
+                            merged.push(phi);
+                        }
+                        self.cur = b_join;
+                        merged
+                    } else {
+                        super::rayquery_lift::emit_ray_meta_load(
+                            &mut self.s,
+                            self.cur,
+                            rq,
+                            true,
+                            meta.kind,
+                            n,
+                            tlas_meta_base,
+                        )
+                    };
+                    if guard.is_none()
+                        && let Some(loop_idx) = ah_loop
+                    {
+                        self.cand_meta_cache
+                            .insert((loop_idx, b, meta.kind, n), computed.clone());
+                    }
+                    computed
+                }
             } else {
                 super::rayquery_lift::emit_ray_meta_load(
                     &mut self.s,
@@ -5951,7 +5937,8 @@ impl<'a> Lower<'a> {
                     rq,
                     meta.candidate,
                     meta.kind,
-                    inst.writes.len(),
+                    n,
+                    tlas_meta_base,
                 )
             };
             for (&(reg, _), x) in inst.writes.iter().zip(vals) {
@@ -8190,10 +8177,22 @@ impl<'a> Lower<'a> {
         true
     }
 
+    /// Suppresses hoisting descriptor handles across `RayQuery::Proceed()` when
+    /// `self.cur_ir` is inside a lifted `AnyHit` body so `amdxc64.dll` does not hold
+    /// extra descriptor VGPRs live across traversal spills.
+    fn skip_hoist_in_anyhit(&self) -> bool {
+        super::native_rt_no_hoist_anyhit()
+            && self.ray_anyhit_blocks.contains_key(&self.cur_ir)
+            && (self.ray_loops.len() > 1 || self.has_anyhit_loop)
+    }
+
     /// DXIL block to emit loop-invariant `Source::Loaded` descriptor work in:
     /// `self.tail[load.0]` before its terminator when `load.0` strictly dominates
     /// `self.cur_ir` and is not a waterfall or lifted/skipped ray block.
     fn hoist_loaded_block(&self, load: Site) -> usize {
+        if self.skip_hoist_in_anyhit() {
+            return self.cur;
+        }
         if !self.x.res.waterfall.loads.contains(&load)
             && load.0 != self.cur_ir
             && !self.ray_entries.contains(&load.0)
@@ -8212,6 +8211,9 @@ impl<'a> Lower<'a> {
     /// creation in: `self.tail[load.0]` before its terminator when `load.0`
     /// strictly dominates `self.cur_ir` and all address operands dominate `load.0`.
     fn hoist_fetched_block(&self, load: Site) -> usize {
+        if self.skip_hoist_in_anyhit() {
+            return self.cur;
+        }
         if !self.x.res.waterfall.loads.contains(&load)
             && load.0 != self.cur_ir
             && !self.ray_entries.contains(&load.0)

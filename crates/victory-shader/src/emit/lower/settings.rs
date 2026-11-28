@@ -94,7 +94,11 @@ pub fn host_settings() -> [u32; 5] {
         | (u32::from(super::super::legacy_mul_opt_on()) << 4)
         | (u32::from(super::super::legacy_mul_plain_on()) << 5)
         | (u32::from(super::super::rdna_valu_opt_on()) << 6)
-        | (u32::from(super::super::rdna_fp16_opt_on()) << 7);
+        | (u32::from(super::super::rdna_fp16_opt_on()) << 7)
+        | (u32::from(super::super::native_rt_twopass_state()) << 8)
+        | (u32::from(super::super::native_rt_fno_mode() & 0x3) << 9)
+        | (u32::from(super::super::native_rt_no_hoist_anyhit()) << 11)
+        | (u32::from(super::super::native_rt_fbt_split_mask()) << 12);
     [
         host_max_wave(),
         super::super::shader::view_heap_limit(),
@@ -138,6 +142,14 @@ thread_local! {
     pub(in crate::emit) static TEST_RDNA_VALU_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test hook for [`super::super::rdna_fp16_opt_on`], for its thread only.
     pub(in crate::emit) static TEST_RDNA_FP16_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Test hook for [`super::super::native_rt_twopass_state`], for its thread only.
+    pub(in crate::emit) static TEST_NATIVE_RT_TWOPASS_STATE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Test hook for [`super::super::native_rt_fno_mode`], for its thread only.
+    pub(in crate::emit) static TEST_NATIVE_RT_FNO_MODE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    /// Test hook for [`super::super::native_rt_no_hoist_anyhit`], for its thread only.
+    pub(in crate::emit) static TEST_NATIVE_RT_NO_HOIST_ANYHIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Test hook for [`super::super::native_rt_fbt_split_mask`], for its thread only.
+    pub(in crate::emit) static TEST_NATIVE_RT_FBT_SPLIT_MASK: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -188,6 +200,26 @@ pub(in crate::emit) fn test_rdna_valu_opt() -> Option<bool> {
 #[cfg(test)]
 pub(in crate::emit) fn test_rdna_fp16_opt() -> Option<bool> {
     TEST_RDNA_FP16_OPT.get()
+}
+
+#[cfg(test)]
+pub(in crate::emit) fn test_native_rt_twopass_state() -> Option<bool> {
+    TEST_NATIVE_RT_TWOPASS_STATE.get()
+}
+
+#[cfg(test)]
+pub(in crate::emit) fn test_native_rt_fno_mode() -> Option<u8> {
+    TEST_NATIVE_RT_FNO_MODE.get()
+}
+
+#[cfg(test)]
+pub(in crate::emit) fn test_native_rt_no_hoist_anyhit() -> Option<bool> {
+    TEST_NATIVE_RT_NO_HOIST_ANYHIT.get()
+}
+
+#[cfg(test)]
+pub(in crate::emit) fn test_native_rt_fbt_split_mask() -> Option<u8> {
+    TEST_NATIVE_RT_FBT_SPLIT_MASK.get()
 }
 
 /// The bits of [`super::super::rdna`] that count on this host.
