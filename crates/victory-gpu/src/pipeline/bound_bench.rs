@@ -2,7 +2,7 @@
 use std::sync::{Arc, Barrier};
 use std::time::Instant;
 
-use super::super::{This, bound, hand_out, pipeline, PIPELINE_IIDS};
+use super::{This, bound, hand_out, pipeline, PIPELINE_IIDS};
 use crate::object::{S_OK, slot};
 
 const BATCHES: usize = 2048;

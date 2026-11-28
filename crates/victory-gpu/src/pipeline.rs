@@ -1250,6 +1250,10 @@ pub fn save_pipeline_cache() {
     library::save(true);
 }
 
+#[cfg(all(windows, test))]
+#[path = "pipeline/bound_bench.rs"]
+mod bound_bench;
+
 #[cfg(test)]
 mod tests {
     #[cfg(all(windows, feature = "diagnostics"))]
@@ -1264,10 +1268,6 @@ mod tests {
 
     use super::*;
     use crate::object::{S_OK, slot};
-
-    #[cfg(windows)]
-    #[path = "pipeline/bound_bench.rs"]
-    mod bound_bench;
 
     fn shaders(p: This) -> Vec<(&'static str, Vec<u8>)> {
         pipeline(p)
