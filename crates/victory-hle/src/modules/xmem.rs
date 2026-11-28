@@ -2034,9 +2034,19 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
     let Some(touched) = pages.get(first..end.div_ceil(PAGE)) else {
         return Vec::new();
     };
-    let slices: Vec<Option<Slice>> = {
+    // A small texture can occupy only part of one page. Keep that snapshot on
+    // the stack, and release the page-table lock before looking up its views.
+    let single;
+    let multiple;
+    let slices: &[Option<Slice>] = {
         let table = page_table();
-        touched.iter().map(|page| table.pages.get(page).cloned()).collect()
+        if let [page] = touched {
+            single = table.pages.get(page).cloned();
+            std::slice::from_ref(&single)
+        } else {
+            multiple = touched.iter().map(|page| table.pages.get(page).cloned()).collect::<Vec<_>>();
+            &multiple
+        }
     };
     let mut pieces: Vec<(usize, usize)> = Vec::new();
     {
