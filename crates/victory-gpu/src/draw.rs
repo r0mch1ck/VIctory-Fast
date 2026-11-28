@@ -1171,7 +1171,25 @@ type CachedSlot = (std::sync::Arc<crate::shadow::Shadow>, u64, bool);
 struct DenseRanges {
     slot_pos: Vec<u32>,
     dense: Vec<(u32, CachedSlot, u64, u64)>,
+    /// Structural changes remain sticky until a full structural publication.
     dirty: bool,
+    bounds_dirty: bool,
+    bounds_index: Option<BoundsIndex>,
+}
+
+#[derive(Default)]
+struct BoundsGroup {
+    head: u32,
+    count: usize,
+    marked: bool,
+}
+
+struct BoundsIndex {
+    /// Snapshot rank and next dense position for each dense position.
+    slots: Vec<(u32, u32)>,
+    groups: Vec<BoundsGroup>,
+    changed: Vec<u32>,
+    covered: usize,
 }
 
 impl DenseRanges {
@@ -1199,7 +1217,20 @@ impl DenseRanges {
                 let pos = self.slot_pos[idx];
                 if pos != u32::MAX {
                     let (_, (old, _, _), old_from, old_to) = &self.dense[pos as usize];
-                    self.dirty |= !std::sync::Arc::ptr_eq(old, &cached.0) || *old_from != from || *old_to != to;
+                    if !std::sync::Arc::ptr_eq(old, &cached.0) {
+                        self.dirty = true;
+                    } else if *old_from != from || *old_to != to {
+                        self.bounds_dirty = true;
+                        if !self.dirty && let Some(index) = &mut self.bounds_index {
+                            let group = index.slots[pos as usize].0;
+                            let state = &mut index.groups[group as usize];
+                            if !state.marked {
+                                state.marked = true;
+                                index.covered += state.count;
+                                index.changed.push(group);
+                            }
+                        }
+                    }
                     self.dense[pos as usize] = (slot, cached, from, to);
                 } else {
                     self.dirty = true;
@@ -1223,6 +1254,73 @@ impl DenseRanges {
                 }
             }
         }
+    }
+
+    /// Update the existing ordered projection without rebuilding its owners or
+    /// membership. Structural changes always bypass and invalidate this index.
+    fn refresh_bounds(&mut self, snapshot: &mut std::sync::Arc<Vec<crate::host::aside::Refresh>>) {
+        if !self.bounds_dirty {
+            return;
+        }
+        let spans = std::sync::Arc::make_mut(snapshot);
+        if self.bounds_index.is_none() {
+            let mut ranks: crate::host::ByCopy<u32> = Default::default();
+            for (rank, (shadow, _, _)) in spans.iter().enumerate() {
+                ranks.insert(std::sync::Arc::as_ptr(shadow) as usize, rank as u32);
+            }
+            let mut groups: Vec<BoundsGroup> = (0..spans.len())
+                .map(|_| BoundsGroup { head: u32::MAX, ..Default::default() })
+                .collect();
+            let mut slots = Vec::with_capacity(self.dense.len());
+            for (pos, (_, (shadow, _, _), from, to)) in self.dense.iter().enumerate() {
+                let rank = ranks[&(std::sync::Arc::as_ptr(shadow) as usize)];
+                let group = &mut groups[rank as usize];
+                slots.push((rank, group.head));
+                if group.count == 0 {
+                    spans[rank as usize].1 = *from;
+                    spans[rank as usize].2 = *to;
+                } else {
+                    spans[rank as usize].1 = spans[rank as usize].1.min(*from);
+                    spans[rank as usize].2 = spans[rank as usize].2.max(*to);
+                }
+                group.head = pos as u32;
+                group.count += 1;
+            }
+            self.bounds_index = Some(BoundsIndex { slots, groups, changed: Vec::new(), covered: 0 });
+        } else if let Some(index) = &mut self.bounds_index {
+            if index.covered > self.dense.len() / 4 {
+                for &rank in &index.changed {
+                    spans[rank as usize].1 = u64::MAX;
+                    spans[rank as usize].2 = 0;
+                }
+                for (pos, (_, _, from, to)) in self.dense.iter().enumerate() {
+                    let rank = index.slots[pos].0 as usize;
+                    if index.groups[rank].marked {
+                        spans[rank].1 = spans[rank].1.min(*from);
+                        spans[rank].2 = spans[rank].2.max(*to);
+                    }
+                }
+            } else {
+                for &rank in &index.changed {
+                    let mut pos = index.groups[rank as usize].head;
+                    let mut from = u64::MAX;
+                    let mut to = 0;
+                    while pos != u32::MAX {
+                        let entry = &self.dense[pos as usize];
+                        from = from.min(entry.2);
+                        to = to.max(entry.3);
+                        pos = index.slots[pos as usize].1;
+                    }
+                    spans[rank as usize].1 = from;
+                    spans[rank as usize].2 = to;
+                }
+            }
+            for rank in index.changed.drain(..) {
+                index.groups[rank as usize].marked = false;
+            }
+            index.covered = 0;
+        }
+        self.bounds_dirty = false;
     }
 }
 
@@ -1836,6 +1934,11 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // active slots (~200k vs ~1M sparse) across 4 coarse worker chunks so the
     // final merge combines only 4 small maps instead of ~60.
     let views = ranges.dense.len() as u32;
+    if !ranges.dirty {
+        // Do this before cloning the local owner so an uncontended snapshot
+        // can be updated in place, while overlapping readers retain theirs.
+        ranges.refresh_bounds(shadow_spans);
+    }
     let snapshot = if ranges.dirty {
         let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Default::default();
         if !ranges.dense.is_empty() {
@@ -1901,6 +2004,8 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         shadow_extras.clear();
         shadow_members.clear();
         shadow_members.extend(snapshot.iter().map(|(s, _, _)| (std::sync::Arc::as_ptr(s) as usize, ())));
+        ranges.bounds_index = None;
+        ranges.bounds_dirty = false;
         ranges.dirty = false;
     }
     drop(kept);
