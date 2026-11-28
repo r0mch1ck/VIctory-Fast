@@ -77,11 +77,26 @@ impl Slots {
 
     /// Those that `which` says, in order.
     fn all(&self, which: impl Fn(u32) -> bool) -> Vec<u32> {
+        self.masked(u64::MAX, which)
+    }
+
+    fn masked(&self, mask: u64, which: impl Fn(u32) -> bool) -> Vec<u32> {
         let mut out = Vec::new();
         for (n, bits) in self.bits.iter().enumerate() {
-            Self::of(n, bits.load(std::sync::atomic::Ordering::Acquire), &mut out, &which);
+            Self::of(n, bits.load(std::sync::atomic::Ordering::Acquire) & mask, &mut out, &which);
         }
         out
+    }
+
+    fn part(&self, part: u32, parts: u32) -> Vec<u32> {
+        if parts != 16 {
+            return self.all(|slot| slot % parts == part);
+        }
+        if part >= parts {
+            return Vec::new();
+        }
+        // Each 64-slot word starts at a multiple of 16.
+        self.masked(0x0001_0001_0001_0001 << part, |_| true)
     }
 
     /// All of them, and none is left.
@@ -3691,7 +3706,7 @@ impl HostHeap {
     /// Of [`HostHeap::buffer_slots`], those of one of `parts` parts: every
     /// slot is in the same part each time.
     pub(crate) fn buffer_slots_of(&self, part: u32, parts: u32) -> Vec<u32> {
-        self.buffers.all(|slot| slot % parts == part)
+        self.buffers.part(part, parts)
     }
 
     /// Removes title slot `index` from the tracked heap-buffer set (e.g. once
@@ -8995,6 +9010,31 @@ mod tests {
         assert!(set.remove(64) && !set.remove(64) && !set.remove(5));
         assert_eq!(set.take(), [0, 63, 130, 199]);
         assert!(set.take().is_empty());
+    }
+
+    #[test]
+    fn spread_slot_scan_matches_modulo_across_words() {
+        let set = Slots::new(131);
+        for slot in [65, 16, 61, 0, 15, 127, 66, 64, 130, 63, 128, 64] {
+            set.put(slot);
+        }
+        let live = [0, 15, 16, 61, 63, 64, 65, 66, 127, 128, 130];
+        for parts in [1, 3, 7, 15, 16, 17, 64, 65] {
+            for part in 0..=parts {
+                let expected: Vec<_> = live.into_iter().filter(|slot| slot % parts == part).collect();
+                assert_eq!(set.part(part, parts), expected, "part {part} of {parts}");
+            }
+        }
+        assert!(Slots::new(0).part(0, 16).is_empty());
+        assert_eq!(set.take(), live);
+        assert!(set.part(0, 16).is_empty());
+
+        let full_words = Slots::new(192);
+        for slot in [191, 192, 190, u32::MAX] {
+            full_words.put(slot);
+        }
+        assert_eq!(full_words.part(15, 16), [191]);
+        assert_eq!(full_words.take(), [190, 191]);
     }
 
     /// A slot a draw read through a table leaves the queue; the title's
