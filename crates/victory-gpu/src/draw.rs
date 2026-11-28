@@ -1171,6 +1171,7 @@ type CachedSlot = (std::sync::Arc<crate::shadow::Shadow>, u64, bool);
 struct DenseRanges {
     slot_pos: Vec<u32>,
     dense: Vec<(u32, CachedSlot, u64, u64)>,
+    dirty: bool,
 }
 
 impl DenseRanges {
@@ -1181,6 +1182,7 @@ impl DenseRanges {
     }
 
     fn clear(&mut self) {
+        self.dirty |= !self.dense.is_empty();
         for &(slot, ..) in &self.dense {
             self.slot_pos[slot as usize] = u32::MAX;
         }
@@ -1196,8 +1198,11 @@ impl DenseRanges {
                 }
                 let pos = self.slot_pos[idx];
                 if pos != u32::MAX {
+                    let (_, (old, _, _), old_from, old_to) = &self.dense[pos as usize];
+                    self.dirty |= !std::sync::Arc::ptr_eq(old, &cached.0) || *old_from != from || *old_to != to;
                     self.dense[pos as usize] = (slot, cached, from, to);
                 } else {
+                    self.dirty = true;
                     self.slot_pos[idx] = self.dense.len() as u32;
                     self.dense.push((slot, cached, from, to));
                 }
@@ -1206,6 +1211,7 @@ impl DenseRanges {
                 if idx < self.slot_pos.len() {
                     let pos = self.slot_pos[idx];
                     if pos != u32::MAX {
+                        self.dirty = true;
                         self.slot_pos[idx] = u32::MAX;
                         let last = self.dense.len() - 1;
                         self.dense.swap_remove(pos as usize);
@@ -1233,19 +1239,24 @@ pub(crate) struct BufferSweep {
     in_place: std::collections::HashMap<u32, InPlaceSlot, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
-    /// Merged unique `(shadow, from, to)` spans from the last full frame sweep,
-    /// enabling O(unique_shadows) intra-frame dirty checks between command lists.
-    shadow_spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// Ordered, immutable reduction of the last full sweep.
+    shadow_spans: std::sync::Arc<Vec<crate::host::aside::Refresh>>,
+    /// Non-owning membership for the snapshot and intra-frame additions.
+    shadow_members: crate::host::ByCopy<()>,
+    /// New intra-frame copies remain alive until the next full publication.
+    shadow_extras: Vec<std::sync::Arc<crate::shadow::Shadow>>,
 }
 
 impl Default for BufferSweep {
     fn default() -> Self {
         Self {
             passes: 0,
-            ranges: DenseRanges::default(),
+            ranges: DenseRanges { dirty: true, ..Default::default() },
             in_place: Default::default(),
             unwatched: Default::default(),
-            shadow_spans: Vec::new(),
+            shadow_spans: Default::default(),
+            shadow_members: Default::default(),
+            shadow_extras: Vec::new(),
         }
     }
 }
@@ -1562,7 +1573,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // released resource goes stale without a write, and a slot written
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
-    let BufferSweep { passes, ranges, in_place, unwatched, shadow_spans } = &mut *kept;
+    let BufferSweep { passes, ranges, in_place, unwatched, shadow_spans, shadow_members, shadow_extras } = &mut *kept;
     let changed = host.buffer_changes();
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
     let mut slots = if all {
@@ -1825,32 +1836,37 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // active slots (~200k vs ~1M sparse) across 4 coarse worker chunks so the
     // final merge combines only 4 small maps instead of ~60.
     let views = ranges.dense.len() as u32;
-    let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Default::default();
-    if !ranges.dense.is_empty() {
-        let chunk_len = ranges.dense.len().div_ceil(4).max(4096);
-        let span_chunks: Vec<&[(u32, CachedSlot, u64, u64)]> = ranges.dense.chunks(chunk_len).collect();
-        let partial: Vec<std::sync::OnceLock<crate::host::ByCopy<(usize, u64, u64)>>> =
-            span_chunks.iter().map(|_| Default::default()).collect();
-        crate::land::each_view(false, span_chunks.len(), &|c| {
-            let mut local: crate::host::ByCopy<(usize, u64, u64)> = Default::default();
-            let base_idx = c * chunk_len;
-            for (offset, (_, (shadow, _, _), from, to)) in span_chunks[c].iter().enumerate() {
-                let key = std::sync::Arc::as_ptr(shadow) as usize;
-                let span = local.entry(key).or_insert((base_idx + offset, *from, *to));
-                span.1 = span.1.min(*from);
-                span.2 = span.2.max(*to);
-            }
-            let _ = partial[c].set(local);
-        });
-        for local in partial.into_iter().filter_map(std::sync::OnceLock::into_inner) {
-            for (key, (dense_idx, from, to)) in local {
-                let span = spans.entry(key).or_insert_with(|| (ranges.dense[dense_idx].1.0.clone(), from, to));
-                span.1 = span.1.min(from);
-                span.2 = span.2.max(to);
+    let snapshot = if ranges.dirty {
+        let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Default::default();
+        if !ranges.dense.is_empty() {
+            let chunk_len = ranges.dense.len().div_ceil(4).max(4096);
+            let span_chunks: Vec<&[(u32, CachedSlot, u64, u64)]> = ranges.dense.chunks(chunk_len).collect();
+            let partial: Vec<std::sync::OnceLock<crate::host::ByCopy<(usize, u64, u64)>>> =
+                span_chunks.iter().map(|_| Default::default()).collect();
+            crate::land::each_view(false, span_chunks.len(), &|c| {
+                let mut local: crate::host::ByCopy<(usize, u64, u64)> = Default::default();
+                let base_idx = c * chunk_len;
+                for (offset, (_, (shadow, _, _), from, to)) in span_chunks[c].iter().enumerate() {
+                    let key = std::sync::Arc::as_ptr(shadow) as usize;
+                    let span = local.entry(key).or_insert((base_idx + offset, *from, *to));
+                    span.1 = span.1.min(*from);
+                    span.2 = span.2.max(*to);
+                }
+                let _ = partial[c].set(local);
+            });
+            for local in partial.into_iter().filter_map(std::sync::OnceLock::into_inner) {
+                for (key, (dense_idx, from, to)) in local {
+                    let span = spans.entry(key).or_insert_with(|| (ranges.dense[dense_idx].1.0.clone(), from, to));
+                    span.1 = span.1.min(from);
+                    span.2 = span.2.max(to);
+                }
             }
         }
-    }
-    let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
+        std::sync::Arc::new(spans.values().cloned().collect::<Vec<_>>())
+    } else {
+        shadow_spans.clone()
+    };
+    let bytes: u64 = snapshot.iter().map(|s| s.2 - s.1).sum();
     // Memory that is not write-watched is copied whole by every refresh.
     // It was once refreshed only every 120 frames (unmapped pages read
     // one by one cost 14 GB a frame in run 11, before they were
@@ -1862,9 +1878,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let every = *EVERY.get_or_init(|| {
         std::env::var("VICTORY_UNWATCHED_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
     });
-    let mut found = Vec::with_capacity(spans.len());
+    let mut found = Vec::with_capacity(snapshot.len());
     let mut next_unwatched = std::collections::HashMap::new();
-    for (shadow, from, to) in spans.values() {
+    for (shadow, from, to) in snapshot.iter() {
         if every > 1 && shadow.unwatched() {
             let id = shadow.id();
             if let Some(&(last, low, high)) = unwatched.get(&id)
@@ -1878,8 +1894,15 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         found.push((shadow.clone(), *from, (*to).min(*from + shadow.left(*from))));
     }
     *unwatched = next_unwatched;
-    shadow_spans.clear();
-    shadow_spans.extend(spans.values().map(|(s, from, to)| (s.clone(), *from, *to)));
+    if ranges.dirty {
+        // Release the old snapshot before its ordered intra-frame additions.
+        let old_snapshot = std::mem::replace(shadow_spans, snapshot.clone());
+        drop(old_snapshot);
+        shadow_extras.clear();
+        shadow_members.clear();
+        shadow_members.extend(snapshot.iter().map(|(s, _, _)| (std::sync::Arc::as_ptr(s) as usize, ())));
+        ranges.dirty = false;
+    }
     drop(kept);
     #[cfg(feature = "diagnostics")]
     let refreshed = std::time::Instant::now();
@@ -1896,7 +1919,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         tracing::info!(
             slots = slots.len(),
             views,
-            copies = spans.len(),
+            copies = snapshot.len(),
             mb = bytes >> 20,
             ms = started.elapsed().as_millis(),
             "buffer views of the heap made ready for shaders that pick them by index"
@@ -1919,7 +1942,7 @@ fn heap_buffer_incremental(
         return Vec::new();
     }
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
-    let BufferSweep { ranges, in_place, shadow_spans, .. } = &mut *kept;
+    let BufferSweep { ranges, in_place, shadow_members, shadow_extras, .. } = &mut *kept;
     let picked_on = crate::picked::on();
     let mut out = Vec::new();
     let mut misses = Vec::new();
@@ -1973,11 +1996,8 @@ fn heap_buffer_incremental(
                 }
                 ranges.set(index, Some(((shadow.clone(), key, written), address, to)));
                 let ptr = std::sync::Arc::as_ptr(&shadow) as usize;
-                if let Some(existing) = shadow_spans.iter_mut().find(|(s, _, _)| std::sync::Arc::as_ptr(s) as usize == ptr) {
-                    existing.1 = existing.1.min(address);
-                    existing.2 = existing.2.max(to);
-                } else {
-                    shadow_spans.push((shadow.clone(), address, to));
+                if shadow_members.insert(ptr, ()).is_none() {
+                    shadow_extras.push(shadow.clone());
                 }
                 let clamped_to = to.min(address.saturating_add(shadow.left(address)));
                 if clamped_to > address {
