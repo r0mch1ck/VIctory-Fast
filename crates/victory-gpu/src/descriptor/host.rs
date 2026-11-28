@@ -8391,8 +8391,10 @@ mod tests {
         let Some(host) = host() else {
             return; // no host GPU here
         };
-        let memory = vec![0u64; 1 << 13];
-        let start = (memory.as_ptr() as u64).next_multiple_of(4096);
+        // Begin on every supported loose-window grid (64 KiB through 4 MiB).
+        // A 4 KiB page alone may begin 4096 bytes into the actual host copy.
+        let memory = crate::resource::Memory::zeroed(16 << 10, 4 << 20).unwrap();
+        let start = memory.address();
         // SAFETY: a plain CPU-side heap of one view.
         let cpu: ID3D12DescriptorHeap = unsafe {
             host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -8418,23 +8420,38 @@ mod tests {
             (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
             View::Placed(false, resource, desc)
         };
-        let width = |v: &View| {
-            let made = make(v, at).expect("a view").expect("a buffer");
-            // SAFETY: a live buffer.
-            unsafe { made.GetDesc() }.Width
-        };
-        for (off, raw, len) in [(8, true, 128u64), (8, false, 4 * 456)] {
-            let v = view(start + off, raw);
-            assert_eq!(width(&v), len.next_multiple_of(256));
-            let (copy, address, bytes) = buffer_copy(&v).unwrap();
-            assert_eq!((copy.span(), address, bytes), ((start + off, len), start + off, len));
-        }
-        for (off, raw) in [(16, true), (32, false)] {
-            let v = view(start + off, raw);
-            let (copy, ..) = buffer_copy(&v).unwrap();
-            assert_ne!(copy.span().0, start + off, "its buffer's copy");
-            // SAFETY: a live buffer.
-            assert_eq!(width(&v), unsafe { copy.buffer.GetDesc() }.Width);
+        // Both page+8 cases are off 16 bytes. Only 4104 is on a 456-byte element.
+        let cases = [
+            (8, true, true),
+            (8, false, true),
+            (16, true, false),
+            (32, false, false),
+            (4104, false, false),
+            (8200, false, true),
+        ];
+        for (offset, raw, exact) in cases {
+            let address = start + offset;
+            let len: u64 = if raw { 128 } else { 4 * 456 };
+            let original =
+                crate::shadow::find(address, 4 * 456).expect("the placed buffer's host copy");
+            let actual_offset = original.offset(address);
+            assert_eq!(actual_offset, offset);
+            let v = view(address, raw);
+            let made = make(&v, at).expect("a view").expect("a buffer");
+            let (copy, from, bytes) = buffer_copy(&v).unwrap();
+            assert_eq!((from, bytes), (address, len));
+            assert_eq!(made, copy.buffer);
+            assert_eq!(std::sync::Arc::ptr_eq(&original, &copy), !exact);
+            // SAFETY: both buffers are live throughout this check.
+            let (width, original_width) =
+                unsafe { (made.GetDesc().Width, original.buffer.GetDesc().Width) };
+            if exact {
+                assert_eq!(copy.span(), (address, len));
+                assert_eq!(width, len.next_multiple_of(256));
+            } else {
+                assert_eq!(width, original_width);
+            }
+            eprintln!("SRV raw={raw} offset={actual_offset} width={width} exact={exact}");
         }
     }
 
