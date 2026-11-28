@@ -5168,16 +5168,27 @@ fn landable(line: &[Option<u64>], completed: u64) -> usize {
 /// 64 KiB piece; the compare hashes the whole piece for each and stores
 /// the hash, so the second of them may find it stored already and not
 /// flag it.
-fn flagged_pieces(flags: &[(usize, u32, bool)]) -> Vec<(usize, u32)> {
-    let mut pieces: Vec<(usize, u32)> = flags.iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect();
+fn flagged_pieces(flags: impl Iterator<Item = (usize, u32, bool)>) -> Vec<(usize, u32)> {
+    let mut pieces: Vec<(usize, u32)> = flags.filter_map(|(copy, piece, wanted)| wanted.then_some((copy, piece))).collect();
     pieces.sort_unstable();
     pieces.dedup();
     pieces
 }
 
+/// Relative positions of selected pieces in one declared range, in order.
+fn flagged_in_range(fetched: &[(usize, u32)], copy: usize, first: u32, count: u32) -> impl Iterator<Item = u32> + '_ {
+    let start = fetched.partition_point(|&key| key < (copy, first));
+    fetched[start..].iter().map_while(move |&(key_copy, piece)| {
+        if key_copy != copy {
+            return None;
+        }
+        piece.checked_sub(first).filter(|&p| p < count)
+    })
+}
+
 #[cfg(test)]
 mod relay_tests {
-    use super::{flagged_pieces, landable};
+    use super::{flagged_in_range, flagged_pieces, landable};
 
     /// Two flights and what follows each: nothing of the second lands
     /// before the card has run it, and nothing behind a flight lands
@@ -5207,12 +5218,24 @@ mod relay_tests {
         // Copy a: piece 3 under two ranges, flagged under the first only;
         // piece 4 not flagged; copy b: piece 3 not flagged, piece 9 flagged.
         let flags = [(a, 3, true), (a, 4, false), (a, 3, false), (b, 3, false), (b, 9, true)];
-        let fetch = flagged_pieces(&flags);
+        let fetch = flagged_pieces(flags.into_iter());
         assert!(fetch.contains(&(a, 3)));
         assert!(!fetch.contains(&(a, 4)));
         assert!(!fetch.contains(&(b, 3)));
         assert!(fetch.contains(&(b, 9)));
         assert_eq!(fetch.len(), 2);
+    }
+
+    #[test]
+    fn selected_ranges_preserve_overlap_copy_and_upper_boundary() {
+        let (a, b) = (0x1000usize, 0x2000usize);
+        let fetch = flagged_pieces([(a, u32::MAX, true), (a, u32::MAX - 1, true), (a, u32::MAX, false), (b, u32::MAX, true)].into_iter());
+        assert_eq!(flagged_in_range(&fetch, a, u32::MAX - 1, 2).collect::<Vec<_>>(), [0, 1]);
+        assert_eq!(flagged_in_range(&fetch, a, u32::MAX, 1).collect::<Vec<_>>(), [0]);
+        assert!(flagged_in_range(&fetch, a, u32::MAX, 0).next().is_none());
+        assert_eq!(flagged_in_range(&fetch, b, u32::MAX - 1, 2).collect::<Vec<_>>(), [1]);
+        assert!(flagged_in_range(&fetch, b + 1, u32::MAX, 1).next().is_none());
+        assert!(flagged_in_range(&[], a, 0, 1).next().is_none());
     }
 }
 
@@ -7754,7 +7777,7 @@ impl Host {
             let mut seen = std::collections::HashSet::new();
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
-                let flags: Vec<(usize, u32, bool)> = plan
+                let flags = plan
                     .ranges
                     .iter()
                     .filter(|r| !r.picked)
@@ -7764,18 +7787,14 @@ impl Host {
                             let wanted = suspects.map_or(flagged, |s| s.wanted((r.shadow.id(), r.span.first + p), flagged));
                             (std::sync::Arc::as_ptr(&r.shadow) as usize, r.span.first + p, wanted)
                         })
-                    })
-                    .collect();
-                let fetched = flagged_pieces(&flags);
+                    });
+                let fetched = flagged_pieces(flags);
                 for r in plan.ranges.iter().filter(|r| !r.picked) {
                     let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
                     if upcheck::on() {
                         upcheck::declared(r.shadow.id(), r.span.from as usize, r.span.to as usize);
                     }
-                    for p in 0..r.span.pieces {
-                        if fetched.binary_search(&(copy, r.span.first + p)).is_err() {
-                            continue;
-                        }
+                    for p in flagged_in_range(&fetched, copy, r.span.first, r.span.pieces) {
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
                         if lo < hi && !seen.contains(&(copy, lo, hi)) {
                             let key = (r.shadow.id(), r.shadow.span().0 as usize + lo, hi - lo);
