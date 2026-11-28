@@ -506,9 +506,9 @@ impl GpuOnlyTracker {
     }
 
     /// Records CPU-uploaded piece indices `[first_piece, last_piece)` at `frame`.
-    /// Returns `true` if the buffer should be sticky-demoted. During boot frames
-    /// (`frame < GPU_ONLY_BOOT_GRACE_FRAME`), unpromoted observation resets do not
-    /// burn `GPU_ONLY_MAX_RESETS` so steady-state Mode-1 promotion still succeeds (`ARCH-05`).
+    /// Returns `true` if the buffer should be sticky-demoted. Mode 1 restarts
+    /// observation on every upload until promotion. Mode 2 applies a boot grace
+    /// period to uploads that overlap previously fetched pieces.
     fn note_upload_at(
         &mut self,
         mode: u8,
@@ -1780,7 +1780,7 @@ mod card_tests {
 
     #[test]
     fn gpu_only_tracker_mode1_promotes_after_warmup_and_demotes_on_upload() {
-        use super::{GPU_ONLY_MAX_RESETS, GPU_ONLY_MIN_FETCHED_PIECES, GPU_ONLY_WARMUP_FRAMES, GpuOnlyTracker};
+        use super::{GPU_ONLY_MIN_FETCHED_PIECES, GPU_ONLY_WARMUP_FRAMES, GpuOnlyTracker};
         let mut t = GpuOnlyTracker::default();
         // Initial boot upload resets warmup so the 60-frame window begins on the first post-boot fetch.
         assert!(!t.note_upload(1, false, 0, 16));
@@ -1793,12 +1793,16 @@ mod card_tests {
         assert_eq!(t.note_fetched(1, 2 + GPU_ONLY_WARMUP_FRAMES, &[0]), (true, false));
         // Any post-promotion CPU upload triggers immediate demotion.
         assert!(t.note_upload(1, true, 5, 6));
-        // Repeated disqualifying uploads during observation eventually sticky-demote.
+        // Arbitrarily many uploads during observation reset the window, even after boot.
         let mut noisy = GpuOnlyTracker::default();
-        for _ in 0..GPU_ONLY_MAX_RESETS {
-            assert!(!noisy.note_upload(1, false, 0, 1));
+        for frame in 6000..6020 {
+            assert_eq!(noisy.note_fetched(1, frame, &[0]), (false, false));
+            assert!(!noisy.note_upload_at(1, false, frame, 0, 1));
         }
-        assert!(noisy.note_upload(1, false, 0, 1));
+        let pieces: Vec<usize> = (0..GPU_ONLY_MIN_FETCHED_PIECES as usize).collect();
+        assert_eq!(noisy.note_fetched(1, 6100, &pieces), (false, false));
+        assert_eq!(noisy.note_fetched(1, 6100 + GPU_ONLY_WARMUP_FRAMES - 1, &[0]), (false, false));
+        assert_eq!(noisy.note_fetched(1, 6100 + GPU_ONLY_WARMUP_FRAMES, &[0]), (true, false));
     }
 
     #[test]
