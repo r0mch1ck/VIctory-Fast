@@ -5168,22 +5168,53 @@ fn landable(line: &[Option<u64>], completed: u64) -> usize {
 /// 64 KiB piece; the compare hashes the whole piece for each and stores
 /// the hash, so the second of them may find it stored already and not
 /// flag it.
-fn flagged_pieces(flags: impl Iterator<Item = (usize, u32, bool)>) -> Vec<(usize, u32)> {
-    let mut pieces: Vec<(usize, u32)> = flags.filter_map(|(copy, piece, wanted)| wanted.then_some((copy, piece))).collect();
-    pieces.sort_unstable();
-    pieces.dedup();
-    pieces
+#[derive(Clone, Copy, Debug)]
+struct FlaggedRun {
+    copy: usize,
+    first: u32,
+    last: u32,
+}
+
+fn flagged_pieces(flags: impl Iterator<Item = (usize, u32, bool)>) -> Vec<FlaggedRun> {
+    let mut runs: Vec<FlaggedRun> = Vec::new();
+    for (copy, piece, wanted) in flags {
+        if !wanted {
+            continue;
+        }
+        if let Some(last) = runs.last_mut() {
+            if last.copy == copy && piece > last.last && piece - last.last == 1 {
+                last.last = piece;
+                continue;
+            }
+        }
+        runs.push(FlaggedRun { copy, first: piece, last: piece });
+    }
+    runs.sort_unstable_by_key(|run| (run.copy, run.first));
+    let mut merged: Vec<FlaggedRun> = Vec::with_capacity(runs.len());
+    for run in runs {
+        if let Some(last) = merged.last_mut() {
+            if last.copy == run.copy && (run.first <= last.last || run.first - last.last == 1) {
+                last.last = last.last.max(run.last);
+                continue;
+            }
+        }
+        merged.push(run);
+    }
+    merged
 }
 
 /// Relative positions of selected pieces in one declared range, in order.
-fn flagged_in_range(fetched: &[(usize, u32)], copy: usize, first: u32, count: u32) -> impl Iterator<Item = u32> + '_ {
-    let start = fetched.partition_point(|&key| key < (copy, first));
-    fetched[start..].iter().map_while(move |&(key_copy, piece)| {
-        if key_copy != copy {
-            return None;
-        }
-        piece.checked_sub(first).filter(|&p| p < count)
-    })
+fn flagged_in_range(runs: &[FlaggedRun], copy: usize, first: u32, count: u32) -> impl Iterator<Item = u32> + '_ {
+    let start = runs.partition_point(|run| (run.copy, run.last) < (copy, first));
+    let end = u64::from(first) + u64::from(count);
+    runs[start..]
+        .iter()
+        .take_while(move |run| run.copy == copy && u64::from(run.first) < end)
+        .flat_map(move |run| {
+            let lo = u64::from(run.first.max(first));
+            let hi = (u64::from(run.last) + 1).min(end);
+            (lo..hi).map(move |piece| (piece - u64::from(first)) as u32)
+        })
 }
 
 #[cfg(test)]
@@ -5219,11 +5250,19 @@ mod relay_tests {
         // piece 4 not flagged; copy b: piece 3 not flagged, piece 9 flagged.
         let flags = [(a, 3, true), (a, 4, false), (a, 3, false), (b, 3, false), (b, 9, true)];
         let fetch = flagged_pieces(flags.into_iter());
-        assert!(fetch.contains(&(a, 3)));
-        assert!(!fetch.contains(&(a, 4)));
-        assert!(!fetch.contains(&(b, 3)));
-        assert!(fetch.contains(&(b, 9)));
-        assert_eq!(fetch.len(), 2);
+        assert_eq!(flagged_in_range(&fetch, a, 3, 2).collect::<Vec<_>>(), [0]);
+        assert!(flagged_in_range(&fetch, b, 3, 1).next().is_none());
+        assert_eq!(flagged_in_range(&fetch, b, 9, 1).collect::<Vec<_>>(), [0]);
+    }
+
+    #[test]
+    fn nonmonotone_overlapping_runs_merge_transitively() {
+        let flags = [(1, 8, true), (1, 9, true), (2, 8, true), (1, 4, true), (1, 5, true),
+            (1, 7, true), (1, 8, true), (1, 6, true), (1, 4, false), (1, 3, true)];
+        let runs = flagged_pieces(flags.into_iter());
+        assert_eq!(flagged_in_range(&runs, 1, 3, 8).collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(flagged_in_range(&runs, 1, 5, 3).collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!(flagged_in_range(&runs, 2, 3, 8).collect::<Vec<_>>(), [5]);
     }
 
     #[test]
@@ -5232,6 +5271,7 @@ mod relay_tests {
         let fetch = flagged_pieces([(a, u32::MAX, true), (a, u32::MAX - 1, true), (a, u32::MAX, false), (b, u32::MAX, true)].into_iter());
         assert_eq!(flagged_in_range(&fetch, a, u32::MAX - 1, 2).collect::<Vec<_>>(), [0, 1]);
         assert_eq!(flagged_in_range(&fetch, a, u32::MAX, 1).collect::<Vec<_>>(), [0]);
+        assert_eq!(flagged_in_range(&fetch, b, u32::MAX - 1, 4).collect::<Vec<_>>(), [1]);
         assert!(flagged_in_range(&fetch, a, u32::MAX, 0).next().is_none());
         assert_eq!(flagged_in_range(&fetch, b, u32::MAX - 1, 2).collect::<Vec<_>>(), [1]);
         assert!(flagged_in_range(&fetch, b + 1, u32::MAX, 1).next().is_none());
