@@ -12424,6 +12424,8 @@ mod wide_refresh_tests {
 #[derive(Default)]
 struct Batch {
     refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    /// A full search found no pending refresh in this gap. An empty gap proves nothing.
+    refresh_gap: (usize, usize),
     /// Where each copy (by address) is in `refreshes`: the list that makes
     /// the heap's buffers ready adds some 4,100 copies, and searching them
     /// for every refresh of a submission was tens of millions of
@@ -13629,15 +13631,21 @@ impl Batch {
         if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
             return;
         }
-        match self.index.get(&key) {
+        let (from, to) = match self.index.get(&key) {
             Some(&at) => {
                 let r = &mut self.refreshes[at];
                 (r.1, r.2) = (r.1.min(address), r.2.max(end));
+                (r.1, r.2)
             }
             None => {
                 self.index.insert(key, self.refreshes.len());
                 self.refreshes.push((shadow.clone(), address, end));
+                (address, end)
             }
+        };
+        // Two disjoint additions to the same shadow can span the entire gap.
+        if from < self.refresh_gap.1 && to > self.refresh_gap.0 {
+            self.refresh_gap = (0, 0);
         }
     }
 
@@ -13776,13 +13784,21 @@ impl Batch {
         if !self.textures.is_empty() {
             self.textures.retain(|_, &mut (at, to)| to <= dst || at >= end);
         }
-        if !self.refreshes.is_empty() {
-            let overlapping: Vec<std::sync::Arc<crate::shadow::Shadow>> = self
-                .refreshes
-                .iter()
-                .filter(|(_, from, to)| *from < end && *to > dst)
-                .map(|(shadow, _, _)| shadow.clone())
-                .collect();
+        if !self.refreshes.is_empty() && (dst < self.refresh_gap.0 || end > self.refresh_gap.1) {
+            let (mut left, mut right) = (0, usize::MAX);
+            let mut overlapping = Vec::new();
+            for (shadow, from, to) in &self.refreshes {
+                if *to <= dst {
+                    left = left.max(*to);
+                } else if *from >= end {
+                    right = right.min(*from);
+                } else {
+                    overlapping.push(shadow.clone());
+                }
+            }
+            if overlapping.is_empty() {
+                self.refresh_gap = (left, right);
+            }
             for shadow in overlapping {
                 self.flush_one(&shadow);
             }
@@ -14212,6 +14228,7 @@ impl Batch {
         self.check_textures();
         self.refresh_textures();
         self.index.clear();
+        self.refresh_gap = (0, 0);
         if self.refreshes.is_empty() {
             return;
         }

@@ -175,6 +175,37 @@ fn pending_refreshes_follow_the_original_order_across_changes_and_disjoint_write
 }
 
 #[test]
+fn a_proven_refresh_gap_survives_removals_and_expires_on_growth() {
+    let mut f = Fixture::new(3);
+    let base = f.title.as_ptr() as usize;
+    f.add(0, 32, 4);
+    f.add(1, 96, 4);
+    f.add(2, 144, 4);
+    f.write(48, 4);
+    let gap = (base + 36, base + 96);
+    assert_eq!(f.batch.refresh_gap, gap);
+
+    f.batch.flush_one(&f.shadows[1]);
+    f.remove(f.shadows[1].id());
+    f.write(60, 2);
+    assert_eq!(f.batch.refresh_gap, gap);
+    f.add(0, 132, 4);
+    assert_eq!(f.batch.refresh_gap, (0, 0));
+    f.write(60, 2);
+    f.check();
+
+    f.write(60, 2);
+    assert_eq!(f.batch.refresh_gap, (0, base + 144));
+    f.add(1, 80, 0);
+    assert_eq!(f.batch.refresh_gap, (0, 0));
+    f.write(79, 2);
+    f.check();
+    f.write(80, 1);
+    f.batch.flush();
+    assert_eq!(f.batch.refresh_gap, (0, 0));
+}
+
+#[test]
 fn overlapping_pending_refreshes_copy_bytes_in_the_pre_write_vector_order() {
     let title: [u8; 12] = [
         0x41, 0x42, 0x43, 0x44, 0xb1, 0xb2, 0xb3, 0xb4, 0xcc, 0xcd, 0xce, 0xcf,
