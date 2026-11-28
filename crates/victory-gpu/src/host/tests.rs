@@ -1,3 +1,5 @@
+mod pending_refresh;
+
     #[test]
     fn meter_line_is_due_at_one_second() {
         use std::time::Duration;
