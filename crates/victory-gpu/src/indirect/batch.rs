@@ -346,6 +346,11 @@ fn pack_key(source: u32, offset: u32, kind: u32) -> u64 {
     (u64::from(source) << 40) | (u64::from(kind) << 32) | u64::from(offset)
 }
 
+const LINEAR_JOBS: usize = 16;
+// At most half full. Each occupied bucket names the newest job for its key.
+const LOOKUP_SLOTS: usize = 2 * JOBS as usize;
+const _: () = assert!(LOOKUP_SLOTS.is_power_of_two() && JOBS <= u16::MAX as u32);
+
 /// The jobs of a pass as the CPU fills them ([`SOURCE`]), and where it
 /// keeps which record is where. Uses inline fixed-capacity arrays so opening
 /// a batch incurs zero heap allocations.
@@ -363,6 +368,8 @@ pub(crate) struct Table {
     flushed_len: u32,
     /// Packed `(source, kind, offset)` key for each active job `0..len`.
     keys: [u64; JOBS as usize],
+    /// Job index plus one, or zero for an empty bucket. Valid when `len > LINEAR_JOBS`.
+    index: [u16; LOOKUP_SLOTS],
     /// How many executions each job is charged for so far (`1..=TIMES`).
     times: [u8; JOBS as usize],
 }
@@ -376,6 +383,7 @@ impl Default for Table {
             len: 0,
             flushed_len: 0,
             keys: [0; JOBS as usize],
+            index: [0; LOOKUP_SLOTS],
             times: [0; JOBS as usize],
         }
     }
@@ -402,7 +410,7 @@ impl Table {
     }
 
     /// Flushes any prior batch count and rebinds this `Table` in place to a new
-    /// upload-memory slot without re-zeroing the 4.6 KiB `keys`/`times` arrays.
+    /// upload-memory slot. The next batch builds its index only if it grows past `LINEAR_JOBS`.
     ///
     /// # Safety
     /// Same safety contract as [`Table::new`].
@@ -437,6 +445,21 @@ impl Table {
         self.flushed_len = 0;
     }
 
+    /// A matching bucket or the first empty one. Taking the high bits of the
+    /// product mixes the source, kind and aligned byte offset into the probe.
+    #[inline]
+    fn key_bucket(&self, key: u64) -> usize {
+        let hash = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut bucket = (hash >> (u64::BITS - LOOKUP_SLOTS.ilog2())) as usize;
+        loop {
+            let entry = self.index[bucket];
+            if entry == 0 || self.keys[usize::from(entry - 1)] == key {
+                return bucket;
+            }
+            bucket = (bucket + 1) & (LOOKUP_SLOTS - 1);
+        }
+    }
+
     /// Appends or deduplicates a job without flushing WC `table[0]` on every
     /// call (`CPU-29`); callers MUST call [`Table::flush`], [`Table::finish`],
     /// or drop the table before the command list executes on the GPU.
@@ -448,26 +471,24 @@ impl Table {
         let table = self.at as *mut u32;
         let place = |i: u32| u64::from(self.base + i * SLOT);
         let track_budget = super::budget_enabled();
-        // Reverse scan hits the most recently allocated job for `key` first so
-        // once a slot reaches `TIMES`, subsequent calls find the overflow slot.
-        for i in (0..self.len as usize).rev() {
-            if self.keys[i] == key {
-                if !track_budget {
-                    // Release shader (`!BUDGET_TRACK`) ignores `times`, so
-                    // duplicate jobs need zero WC memory writes.
-                    return Some(place(i as u32));
+        let len = self.len as usize;
+        let bucket = (len > LINEAR_JOBS).then(|| self.key_bucket(key));
+        let existing = match bucket {
+            Some(bucket) => self.index[bucket].checked_sub(1).map(usize::from),
+            None => self.keys[..len].iter().rposition(|&k| k == key),
+        };
+        if let Some(i) = existing {
+            if !track_budget {
+                // Release shader ignores `times`; duplicate jobs need no WC write.
+                return Some(place(i as u32));
+            }
+            if u32::from(self.times[i]) < TIMES {
+                self.times[i] += 1;
+                // SAFETY: the job's own word of the table ([`Table::new`]).
+                unsafe {
+                    table.add(4 + 4 * i).write_volatile(job(source, kind, u32::from(self.times[i])));
                 }
-                if u32::from(self.times[i]) < TIMES {
-                    self.times[i] += 1;
-                    // SAFETY: the job's own word of the table ([`Table::new`]).
-                    unsafe {
-                        table
-                            .add(4 + 4 * i)
-                            .write_volatile(job(source, kind, u32::from(self.times[i])));
-                    }
-                    return Some(place(i as u32));
-                }
-                break;
+                return Some(place(i as u32));
             }
         }
         let i = self.len;
@@ -477,6 +498,16 @@ impl Table {
         self.keys[i as usize] = key;
         self.times[i as usize] = 1;
         self.len = i + 1;
+        if let Some(bucket) = bucket {
+            self.index[bucket] = i as u16 + 1;
+        } else if len == LINEAR_JOBS {
+            self.index.fill(0);
+            // A saturated job may already have a newer slot. Insert in job order.
+            for j in 0..self.len as usize {
+                let bucket = self.key_bucket(self.keys[j]);
+                self.index[bucket] = j as u16 + 1;
+            }
+        }
         // SAFETY: inside the table: fewer than [`JOBS`] jobs before it.
         unsafe {
             let to = table.add(4 + 4 * i as usize);
